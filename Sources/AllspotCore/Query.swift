@@ -45,6 +45,9 @@ public final class CompiledQuery: @unchecked Sendable {
     private let regexLiterals: UnsafeMutableBufferPointer<UnsafeBufferPointer<UInt8>>
     /// 대소문자 무시 정규식에서 s는 옛 글자 ſ(U+017F)와도 맞으므로, 꼭 있어야 하는 글자에 s가 있으면 ſ가 든 이름은 거르지 않는다.
     private let regexLiteralHasS: UnsafeMutableBufferPointer<Bool>
+    /// 정규식마다 가벼운 매처(맡을 수 있는 문법일 때만). 판단할 수 없는 이름만 NSRegularExpression으로 넘긴다.
+    private let fastRegexes: [FastRegex?]
+    private let fastRegexRefs: UnsafeMutableBufferPointer<Unmanaged<FastRegex>?>
     let needsPath: Bool
     /// 이름 색인 밖에서 답을 구해 와야 하는 조건들
     public let externalTerms: [ExternalTerm]
@@ -80,6 +83,10 @@ public final class CompiledQuery: @unchecked Sendable {
         regexRefs = .allocate(capacity: max(regexes.count, 1))
         regexLiterals = .allocate(capacity: max(regexes.count, 1))
         regexLiteralHasS = .allocate(capacity: max(regexes.count, 1))
+        fastRegexes = regexes.map { FastRegex.compile($0.pattern) }
+        fastRegexRefs = .allocate(capacity: max(regexes.count, 1))
+        fastRegexRefs.initialize(repeating: nil)
+        for (i, fast) in fastRegexes.enumerated() { fastRegexRefs[i] = fast.map { Unmanaged.passUnretained($0) } }
         var owned = owned
         for (i, regex) in regexes.enumerated() {
             regexRefs[i] = Unmanaged.passUnretained(regex)
@@ -105,6 +112,7 @@ public final class CompiledQuery: @unchecked Sendable {
         regexRefs.deallocate()
         regexLiterals.deallocate()
         regexLiteralHasS.deallocate()
+        fastRegexRefs.deallocate()
         for pointer in owned { pointer.deallocate() }
     }
 
@@ -185,6 +193,11 @@ public final class CompiledQuery: @unchecked Sendable {
                 result = false
                 break
             }
+            if let fast = fastRegexRefs[r],
+               let known = fast._withUnsafeGuaranteedRef({ $0.matches(p, n, &scratch.regex) }) {
+                result = known
+                break
+            }
             // 일치 여부만 필요하므로 결과 객체를 만들지 않는 쪽을 쓴다. 정규식 객체의 참조 수도 건드리지 않는다.
             let string = String(decoding: UnsafeBufferPointer(start: p, count: n), as: UTF8.self) as NSString
             result = regexRefs[r]._withUnsafeGuaranteedRef {
@@ -231,6 +244,8 @@ struct PathScratch {
     /// 방금 만든 경로의 부모 폴더와 그 경로 길이. 같은 폴더의 항목은 이어서 나오므로 이름만 갈아 끼운다.
     private var cachedParent: Int32 = -2
     private var parentLength = 0
+    /// 가벼운 정규식 매처의 작업 공간
+    var regex = FastRegex.Scratch()
 
     init() {
         buffer = .allocate(capacity: capacity)
@@ -241,6 +256,7 @@ struct PathScratch {
     func free() {
         buffer.deallocate()
         scalars.deallocate()
+        regex.free()
     }
 
     mutating func build(_ i: Int, _ v: IndexView) {

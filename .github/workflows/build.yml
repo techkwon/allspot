@@ -25,6 +25,8 @@ jobs:
 
       - name: Fuzzy search self-test
         run: .build/release/allspot-cli fuzzy "$(mktemp -d)"
+      - name: Regex matcher self-test
+        run: .build/release/allspot-cli regex
 
       - name: App bundle
         run: ./scripts/build-app.sh

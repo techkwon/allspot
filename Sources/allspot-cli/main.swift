@@ -279,6 +279,123 @@ func fuzzyTest(_ root: String) {
     exit(ok ? 0 : 1)
 }
 
+/// 가벼운 정규식 매처가 NSRegularExpression(대소문자 무시)과 같은 답을 내는지 무작위 패턴으로 대조한다.
+func regexTest() {
+    var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+    func next(_ n: Int) -> Int {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return Int((state >> 33) % UInt64(n))
+    }
+    func pick(_ items: [String]) -> String { items[next(items.count)] }
+    let literals = ["a", "b", "c", "A", "B", "0", "1", "9", "_", "-", " ", "/", "x", ",", "\\.", "\\-", "\\[", "\\$", "\\+"]
+    let classes = ["[abc]", "[a-c]", "[^a-c]", "[A-C]", "[^A-C0-9]", "[\\d_]", "[^\\w]", "[a.,]", "[0-9a-f]", "[\\s\\-]", "[^\\d]",
+                   "[\\W]", "[^\\S]", "[x\\.]", "[b-b]", "[^_]"]
+    let shorthands = ["\\d", "\\D", "\\w", "\\W", "\\s", "\\S", "."]
+    let quantifiers = ["", "", "", "", "*", "+", "?", "{2}", "{1,3}", "{2,}", "{0,2}", "*?", "+?", "??", "{1,2}?"]
+    // 반복되는 묶음 안에는 끝없는 반복을 넣지 않는다. 겹친 반복은 기준인 NSRegularExpression이 끝나지 않을 만큼 느려진다.
+    let boundedQuantifiers = ["", "", "", "?", "{2}", "{1,2}"]
+    func sequence(_ depth: Int, _ bounded: Bool = false) -> String {
+        let quantifiers = bounded ? boundedQuantifiers : quantifiers
+        var out = ""
+        for _ in 0..<(1 + next(4)) {
+            switch next(12) {
+            case 0: out += "^"
+            case 1: out += "$"
+            case 2, 3: out += pick(classes) + pick(quantifiers)
+            case 4, 5: out += pick(shorthands) + pick(quantifiers)
+            case 6 where depth < 2:
+                // 빈 글과도 맞는 묶음에 게으른 끝없는 반복((?:a?)*? 꼴)을 붙이면 ICU가 끝나지 않으므로 묶음에는 붙이지 않는다.
+                let q = pick(quantifiers.filter { !["*?", "+?", "{2,}"].contains($0) })
+                out += (next(2) == 0 ? "(" : "(?:") + alternation(depth + 1, bounded || !q.isEmpty) + ")" + q
+            default: out += pick(literals) + pick(quantifiers)
+            }
+        }
+        return out
+    }
+    func alternation(_ depth: Int, _ bounded: Bool = false) -> String {
+        var parts = [sequence(depth, bounded)]
+        while next(4) == 0 { parts.append(next(8) == 0 ? "" : sequence(depth, bounded)) }
+        return parts.joined(separator: "|")
+    }
+    let plain = Array("abcABC019_-. /x,[$+")
+    let odd = ["é", "한", "ſ", "\u{212A}", "\t", "ı", "İ", "ǆ"]
+    func text() -> String {
+        var out = ""
+        for _ in 0..<next(9) { out += next(40) == 0 ? pick(odd) : String(plain[next(plain.count)]) }
+        return out
+    }
+    let trace = ProcessInfo.processInfo.environment["ALLSPOT_REGEX_TRACE"] != nil
+    var ok = true
+    var compared = 0, fast = 0, patterns = 0, undecided = 0
+    var scratch = FastRegex.Scratch()
+    defer { scratch.free() }
+    func compare(_ pattern: String, _ regex: NSRegularExpression, _ matcher: FastRegex, _ sample: String) {
+        let bytes = Array(sample.utf8)
+        let got = bytes.withUnsafeBufferPointer { buffer -> Bool? in
+            // 빈 글도 유효한 주소로 넘긴다.
+            var zero: UInt8 = 0
+            return buffer.baseAddress.map { matcher.matches($0, bytes.count, &scratch) } ?? matcher.matches(&zero, 0, &scratch)
+        }
+        guard let got else { undecided += 1; return }
+        let ns = sample as NSString
+        let expected = regex.rangeOfFirstMatch(in: sample, range: NSRange(location: 0, length: ns.length)).location != NSNotFound
+        compared += 1
+        if got != expected {
+            if ok { print("  ✗ /\(pattern)/ 와 \"\(sample)\": 가벼운 매처 \(got), 기준 \(expected)") }
+            ok = false
+        }
+    }
+    for _ in 0..<6000 {
+        let pattern = alternation(0)
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+        patterns += 1
+        guard let matcher = FastRegex.compile(pattern) else { continue }
+        fast += 1
+        for _ in 0..<40 {
+            let sample = text()
+            if trace { FileHandle.standardError.write("\(pattern)\t\(sample)\n".data(using: .utf8)!) }
+            compare(pattern, regex, matcher, sample)
+        }
+    }
+    print("  \(ok ? "✓" : "✗") 무작위 패턴 \(patterns)개 중 \(fast)개를 가벼운 매처가 맡음, \(compared)번 대조(판단 보류 \(undecided)번)")
+    if fast * 10 < patterns * 8 || compared < 100_000 { ok = false; print("  ✗ 대조한 양이 너무 적음") }
+
+    // 자주 쓰는 꼴은 꼭 맡아야 하고, 뜻을 보장할 수 없는 꼴은 맡지 않아야 한다.
+    let must: [(String, [String], [String])] = [
+        ("^\\d{4}-\\d{2}", ["2026-01 회의.txt", "1999-12"], ["a2026-01", "202-01", "2026_01"]),
+        ("^img_\\d+", ["img_0001.png", "IMG_7.jpg"], ["img_.png", "ximg_1"]),
+        ("\\.(jpe?g|png)$", ["a.jpg", "b.JPEG", "c.png"], ["a.jpg.txt", "png", "a.jpgg"]),
+        ("^[a-f0-9]{8}$", ["deadbeef", "0123ABCD"], ["deadbee", "deadbeefs", "ghijklmn"]),
+        ("backup( copy)?\\.zip", ["backup.zip", "my backup copy.zip"], ["backup  copy.zip", "backupzip"]),
+        ("^$", [""], ["a"]),
+        ("v\\d+\\.\\d+", ["app-v1.20.dmg"], ["v1", "v.2"]),
+    ]
+    for (pattern, yes, no) in must {
+        guard let matcher = FastRegex.compile(pattern), let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            ok = false
+            print("  ✗ /\(pattern)/ 를 맡지 못함")
+            continue
+        }
+        var pass = true
+        for (samples, want) in [(yes, true), (no, false)] {
+            for sample in samples {
+                compare(pattern, regex, matcher, sample)
+                let ns = sample as NSString
+                if (regex.rangeOfFirstMatch(in: sample, range: NSRange(location: 0, length: ns.length)).location != NSNotFound) != want { pass = false }
+            }
+        }
+        if !pass { ok = false }
+        print("  \(pass && ok ? "✓" : "✗") /\(pattern)/")
+    }
+    let mustNot = ["a(?=b)", "(a)\\1", "\\bword\\b", "a*+", "\\p{L}+", "한글\\d", "[[:alpha:]]", "(?i)a", "a{2", "[a-]", "\\x41", "[a&&b]"]
+    let taken = mustNot.filter { FastRegex.compile($0) != nil }
+    if !taken.isEmpty { ok = false }
+    print("  \(taken.isEmpty ? "✓" : "✗") 보장할 수 없는 문법 \(mustNot.count)개는 맡지 않음 \(taken)")
+    print(ok ? "정규식 대조 확인: 모두 통과" : "정규식 대조 확인: 실패 있음")
+    exit(ok ? 0 : 1)
+}
+
+
 /// 저장본 복사본을 앱처럼(읽기 전용이 아니게) 열어 디스크와 맞추는 데 걸리는 시간과 색인 크기 변화를 잰다.
 func resyncBench(_ cachePath: String) {
     let controller = IndexController(configuration: IndexController.appConfiguration(), cacheURL: URL(fileURLWithPath: cachePath))
@@ -303,8 +420,9 @@ func resyncBench(_ cachePath: String) {
 
 let args = CommandLine.arguments
 if args.count == 2 && args[1] == "docs" { docsTest() }
+if args.count == 2 && args[1] == "regex" { regexTest() }
 guard args.count >= 3 else {
-    print("사용법: allspot-cli bench <폴더> [검색어...] | allspot-cli watch <폴더> | allspot-cli fuzzy <폴더> | allspot-cli docs")
+    print("사용법: allspot-cli bench <폴더> [검색어...] | allspot-cli watch <폴더> | allspot-cli fuzzy <폴더> | allspot-cli docs | allspot-cli regex")
     exit(2)
 }
 switch args[1] {
