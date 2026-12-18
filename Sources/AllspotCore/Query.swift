@@ -361,7 +361,13 @@ enum RegexLiteral {
             i += 1
         }
         flush()
-        return best.count >= 2 ? best : nil
+        guard best.count >= 2 else { return nil }
+        // s가 든 글은 ſ가 있는 이름을 따로 살펴야 해서 이름마다 한 번 더 훑게 된다. s를 뺀 조각이 충분히 길면 그쪽을 쓴다.
+        let pieces = best.split(separator: UInt8(ascii: "s"), omittingEmptySubsequences: true)
+        if best.contains(UInt8(ascii: "s")), let longest = pieces.max(by: { $0.count < $1.count }), longest.count >= 3 {
+            return Array(longest)
+        }
+        return best
     }
 }
 

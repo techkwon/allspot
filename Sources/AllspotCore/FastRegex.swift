@@ -37,10 +37,33 @@ public final class FastRegex {
     let ranges: UnsafeMutablePointer<UInt32>
     /// 패턴이 ^로만 시작하면 첫 자리에서만 출발한다.
     let anchoredStart: Bool
+    /// 정규식마다 다른 번호. 스레드별 상태 전이 표가 어느 정규식의 것인지 가린다(객체 주소는 재사용될 수 있어 쓰지 않는다).
+    let serial: UInt64
+    private static let serialLock = NSLock()
+    nonisolated(unsafe) private static var lastSerial: UInt64 = 0
+    /// 맞는 부분의 첫 글자가 될 수 있는 ASCII 글자들. 진행 중인 상태가 없을 때 여기에 없는 글자는 바로 건너뛴다.
+    /// (긴 경로에서 `/` 같은 출발 글자가 나올 때까지 자리마다 상태를 풀어 보지 않아도 된다.)
+    let firstLow: UInt64
+    let firstHigh: UInt64
+    /// 패턴이 글자 아닌 ASCII(문장부호·숫자)로 시작하면 그 머리글. 진행 중인 상태가 없을 때 이 글이 나오는 곳으로 바로 건너뛴다.
+    /// 영문자는 넣지 않는다: 대소문자가 다르거나 ſ처럼 접히는 글자가 글에 있으면 바이트 비교로는 놓친다.
+    /// 문장부호·숫자는 그 글자 자체로만 맞으므로, 건너뛴 구간에 모르는 글자가 있어도 거기서 맞기 시작할 수 없다.
+    let prefix: UnsafeMutablePointer<UInt8>
+    let prefixCount: Int
+    /// 글의 처음도 끝도 아닌 자리에서, 명령마다 글자를 쓰지 않고 닿는 "글자를 쓰는 명령"들을 미리 구해 둔 표.
+    /// closureStart[pc]..<closureStart[pc + 1] 이 closureItems 안의 구간이고, closureMatch[pc]는 match에 닿는지다.
+    /// 자리마다 스택으로 풀어 보는 것보다 훨씬 싸다. 표가 너무 크면 만들지 않는다(nil).
+    let closureStart: UnsafeMutablePointer<Int32>?
+    let closureItems: UnsafeMutablePointer<UInt16>
+    let closureMatch: UnsafeMutablePointer<Bool>
 
     deinit {
         program.deallocate()
         ranges.deallocate()
+        prefix.deallocate()
+        closureStart?.deallocate()
+        closureItems.deallocate()
+        closureMatch.deallocate()
     }
 
     /// ASCII 밖에서 뜻이 분명한 글자인가
@@ -56,6 +79,76 @@ public final class FastRegex {
         program = .allocate(capacity: instructions.count)
         program.initialize(from: instructions, count: instructions.count)
         self.anchoredStart = anchoredStart
+        Self.serialLock.lock()
+        Self.lastSerial += 1
+        serial = Self.lastSerial
+        Self.serialLock.unlock()
+        // 처음 자리에서 글자를 쓰지 않고 닿을 수 있는 명령들을 모은다. ^는 지나갈 수 있다고 보고(넉넉하게), $는 막힌 것으로 본다.
+        var low: UInt64 = 0, high: UInt64 = 0
+        var seen = [Bool](repeating: false, count: instructions.count)
+        var stack = [0]
+        while let pc = stack.popLast() {
+            if seen[pc] { continue }
+            seen[pc] = true
+            let ins = instructions[pc]
+            switch ins.op {
+            case .jump: stack.append(Int(ins.x))
+            case .split: stack.append(Int(ins.x)); stack.append(Int(ins.y))
+            case .begin: stack.append(pc + 1)
+            case .end, .match: break
+            case .char:
+                if ins.char < 64 { low |= UInt64(1) << UInt64(ins.char) } else if ins.char < 128 { high |= UInt64(1) << UInt64(ins.char - 64) }
+            case .set: low |= ins.low; high |= ins.high
+            case .any: low = ~0; high = ~0
+            }
+        }
+        firstLow = low
+        firstHigh = high
+        var head: [UInt8] = []
+        if !anchoredStart {
+            for ins in instructions {
+                guard ins.op == .char, ins.char > 0x20, ins.char < 0x7F, !(ins.char >= 97 && ins.char <= 122) else { break }
+                head.append(UInt8(ins.char))
+            }
+        }
+        prefix = .allocate(capacity: max(head.count, 1))
+        prefix.initialize(from: head, count: head.count)
+        prefixCount = head.count
+
+        var starts: [Int32] = [], items: [UInt16] = [], reaches: [Bool] = []
+        var tooBig = false
+        for origin in 0..<instructions.count {
+            starts.append(Int32(items.count))
+            var visited = [Bool](repeating: false, count: instructions.count)
+            var pending = [origin]
+            var reachesMatch = false
+            while let pc = pending.popLast() {
+                if visited[pc] { continue }
+                visited[pc] = true
+                let ins = instructions[pc]
+                switch ins.op {
+                case .jump: pending.append(Int(ins.x))
+                case .split: pending.append(Int(ins.x)); pending.append(Int(ins.y))
+                case .begin, .end: break // 처음도 끝도 아닌 자리에서는 지나갈 수 없다.
+                case .match: reachesMatch = true
+                case .char, .set, .any: items.append(UInt16(pc))
+                }
+            }
+            reaches.append(reachesMatch)
+            if items.count > 40_000 { tooBig = true; break }
+        }
+        starts.append(Int32(items.count))
+        closureItems = .allocate(capacity: max(items.count, 1))
+        closureItems.initialize(from: items, count: items.count)
+        closureMatch = .allocate(capacity: max(reaches.count, 1))
+        closureMatch.initialize(from: reaches, count: reaches.count)
+        if tooBig {
+            closureStart = nil
+        } else {
+            let table = UnsafeMutablePointer<Int32>.allocate(capacity: starts.count)
+            table.initialize(from: starts, count: starts.count)
+            closureStart = table
+        }
     }
 
     public static func compile(_ pattern: String) -> FastRegex? {
@@ -334,8 +427,11 @@ public final class FastRegex {
         /// 묶음 안에서 \ 없이 써도 뜻이 분명한 글자
         private static func isClassPlain(_ c: UInt32) -> Bool {
             (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || FastRegex.isKnownWide(c)
-                || c == UInt32(UInt8(ascii: "_")) || c == UInt32(UInt8(ascii: " ")) || c == UInt32(UInt8(ascii: ".")) || c == UInt32(UInt8(ascii: ","))
+                || c < 128 && Self.classPunctuation.contains(UInt8(c))
         }
+
+        /// 묶음 안에서 특별한 뜻이 없는 문장부호. `[ ] \ ^ - & { } $ :` 는 뜻이 있을 수 있어 \ 를 붙였을 때만 받는다.
+        private static let classPunctuation: Set<UInt8> = Set("_ .,/!#%'()*+;<=>?@~|\"".utf8)
 
         /// \ 뒤에 와서 그 글자 자체를 뜻하는 것(영문자·숫자는 뜻이 따로 있으므로 뺀다)
         private static func isPunctuation(_ c: UInt32) -> Bool {
@@ -369,6 +465,8 @@ public final class FastRegex {
         let stack: UnsafeMutablePointer<UInt16>
         let mark: UnsafeMutablePointer<UInt32>
         var generation: UInt32 = 0
+        /// 지금 쓰는 정규식의 상태 전이 표(처음 쓸 때 만든다)
+        var automaton: Automaton?
 
         public init() {
             current = .allocate(capacity: FastRegex.maxProgram + 1)
@@ -418,26 +516,209 @@ public final class FastRegex {
         return false
     }
 
-    /// 맞으면 true, 안 맞으면 false. 이 매처가 판단할 수 없는 글자(제어 문자·ASCII 밖)를 만나면 nil.
+    /// 한 번 본 "상태 묶음 + 글자 → 다음 상태 묶음"을 기억해 두는 표(지연 DFA). 스레드마다, 정규식마다 하나.
+    /// 상태는 "이 자리에 막 도착한 명령들"의 묶음이다. ASCII 글자만 표로 처리하고, 그 밖의 글자를 만나면
+    /// 그 자리부터 simulate가 이어받는다. 상태가 너무 많아지면 표를 더 늘리지 않고 simulate로 넘긴다.
+    final class Automaton {
+        static let maxStates = 128
+        static let matchesHere: UInt8 = 1, matchesAtEnd: UInt8 = 2, idle: UInt8 = 4
+        let owner: UInt64
+        /// [상태 * 128 + 글자] → 다음 상태, 아직 모르면 -1
+        let transitions: UnsafeMutablePointer<Int32>
+        let flags: UnsafeMutablePointer<UInt8>
+        /// 상태마다: 도착한 명령들(정렬), 그리고 거기서 글자를 쓰지 않고 닿는 "글자를 쓰는 명령"들
+        var arrived: [[UInt16]] = []
+        var consuming: [[UInt16]] = []
+        var index: [[UInt16]: Int32] = [:]
+        var full = false
+
+        init(owner: UInt64) {
+            self.owner = owner
+            transitions = .allocate(capacity: Self.maxStates * 128)
+            transitions.initialize(repeating: -1, count: Self.maxStates * 128)
+            flags = .allocate(capacity: Self.maxStates)
+            flags.initialize(repeating: 0, count: Self.maxStates)
+        }
+
+        deinit {
+            transitions.deallocate()
+            flags.deallocate()
+        }
+    }
+
+    @inline(__always) private func bump(_ s: inout Scratch) {
+        s.generation &+= 1
+        if s.generation == 0 {
+            s.mark.update(repeating: 0, count: FastRegex.maxProgram + 1)
+            s.generation = 1
+        }
+    }
+
+    /// 도착한 명령 묶음으로 상태를 찾거나 새로 만든다. 꽉 찼으면 -1.
+    private func state(for arrived: [UInt16], initial: Bool, _ a: Automaton, _ s: inout Scratch) -> Int32 {
+        if !initial, let known = a.index[arrived] { return known }
+        guard a.arrived.count < Automaton.maxStates, let closureStart else {
+            a.full = true
+            return -1
+        }
+        var flags: UInt8 = 0
+        var consuming: [UInt16] = []
+        if initial {
+            // 글의 맨 처음: ^를 지나갈 수 있다.
+            bump(&s)
+            var n = 0
+            if add(0, s.next, &n, atStart: true, atEnd: false, &s) { flags |= Automaton.matchesHere }
+            consuming = (0..<n).map { s.next[$0] }
+        } else {
+            // 고정되지 않은 패턴은 어느 자리에서나 처음(0)에서도 출발한다.
+            let origins = anchoredStart ? arrived : arrived + [0]
+            var seen = Set<UInt16>()
+            for pc in origins {
+                if closureMatch[Int(pc)] { flags |= Automaton.matchesHere }
+                for j in Int(closureStart[Int(pc)])..<Int(closureStart[Int(pc) + 1]) where seen.insert(closureItems[j]).inserted {
+                    consuming.append(closureItems[j])
+                }
+            }
+            // 글의 끝: $를 지나갈 수 있다.
+            bump(&s)
+            var n = 0
+            for pc in origins where add(Int(pc), s.next, &n, atStart: false, atEnd: true, &s) {
+                flags |= Automaton.matchesAtEnd
+                break
+            }
+            if arrived.isEmpty { flags |= Automaton.idle }
+        }
+        let id = Int32(a.arrived.count)
+        a.arrived.append(arrived)
+        a.consuming.append(consuming)
+        a.flags[Int(id)] = flags
+        if !initial { a.index[arrived] = id }
+        return id
+    }
+
+    /// 상태에서 글자 c(ASCII, 소문자로 접은 것)를 읽은 다음 상태. 꽉 찼으면 -1.
+    private func transition(_ from: Int, _ c: UInt32, _ a: Automaton, _ s: inout Scratch) -> Int32 {
+        var arrived: [UInt16] = []
+        for pc in a.consuming[from] {
+            let ins = program[Int(pc)]
+            let ok: Bool
+            switch ins.op {
+            case .char: ok = ins.char == c
+            case .set: ok = (c < 64 ? ins.low >> UInt64(c) : ins.high >> UInt64(c - 64)) & 1 != 0
+            default: ok = true
+            }
+            if ok { arrived.append(pc + 1) }
+        }
+        arrived.sort()
+        let to = state(for: arrived, initial: false, a, &s)
+        if to >= 0 { a.transitions[from << 7 | Int(c)] = to }
+        return to
+    }
+
+    /// 맞으면 true, 안 맞으면 false. 이 매처가 판단할 수 없는 글자(제어 문자·모르는 글자)를 만나면 nil.
     @inline(__always)
     public func matches(_ text: UnsafePointer<UInt8>, _ length: Int, _ s: inout Scratch) -> Bool? {
-        let current = s.current, next = s.next
-        var currentCount = 0
+        guard length > 0, closureStart != nil else { return simulate(text, length, &s, from: 0, count: 0) }
+        if s.automaton?.owner != serial {
+            let fresh = Automaton(owner: serial)
+            _ = state(for: [], initial: true, fresh, &s)
+            s.automaton = fresh
+        }
+        guard let a = s.automaton, !a.full else { return simulate(text, length, &s, from: 0, count: 0) }
+        let transitions = a.transitions, flags = a.flags
+        var state = 0
         var position = 0
+        while position < length {
+            let f = flags[state]
+            if f & Automaton.matchesHere != 0 { return true }
+            if f & Automaton.idle != 0 {
+                if anchoredStart { return false }
+                if prefixCount > 0 {
+                    // 진행 중인 상태가 없으면 머리글이 나오는 곳으로 바로 간다. 없으면 맞을 수 없다.
+                    let rest = length - position
+                    let found = prefixCount == 1 ? memchr(text + position, Int32(prefix[0]), rest) : memmem(text + position, rest, prefix, prefixCount)
+                    guard let found else { return false }
+                    position = UnsafePointer(found.assumingMemoryBound(to: UInt8.self)) - text
+                }
+            }
+            let raw = text[position]
+            var to: Int32 = -1
+            if raw >= 0x20 && raw < 0x7F {
+                let c = Int(raw >= 65 && raw <= 90 ? raw + 32 : raw)
+                to = transitions[state << 7 | c]
+                if to < 0 { to = transition(state, UInt32(c), a, &s) }
+            }
+            if to < 0 {
+                // 표로 다루지 않는 글자이거나 표가 꽉 찼다: 이 자리부터 하나씩 따라간다.
+                let arrived = a.arrived[state]
+                for (k, pc) in arrived.enumerated() { s.current[k] = pc }
+                return simulate(text, length, &s, from: position, count: arrived.count)
+            }
+            state = Int(to)
+            position += 1
+        }
+        return flags[state] & Automaton.matchesAtEnd != 0
+    }
+
+    /// 상태 묶음을 글자마다 직접 따라간다. position 자리에 막 도착한 명령들이 s.current에 count개 들어 있다.
+    private func simulate(_ text: UnsafePointer<UInt8>, _ length: Int, _ s: inout Scratch, from start: Int, count: Int) -> Bool? {
+        let current = s.current, next = s.next
+        var currentCount = count
+        var position = start
         while true {
             s.generation &+= 1
             if s.generation == 0 {
                 s.mark.update(repeating: 0, count: FastRegex.maxProgram + 1)
                 s.generation = 1
             }
+            if currentCount == 0 && position > 0 && prefixCount > 0 {
+                // 진행 중인 상태가 없으면 머리글이 나오는 곳으로 바로 간다. 없으면 맞을 수 없다.
+                let rest = length - position
+                let found = prefixCount == 1 ? memchr(text + position, Int32(prefix[0]), rest) : memmem(text + position, rest, prefix, prefixCount)
+                guard let found else { return false }
+                position = UnsafePointer(found.assumingMemoryBound(to: UInt8.self)) - text
+            } else if currentCount == 0 && position > 0 {
+                // 진행 중인 상태가 없으면 출발 글자가 나올 때까지 건너뛴다. ASCII 밖 글자와 제어 문자는 아래에서 제대로 본다.
+                while position < length {
+                    let b = text[position]
+                    if b < 0x20 || b >= 0x7F { break }
+                    let f = UInt64(b >= 65 && b <= 90 ? b + 32 : b)
+                    if (f < 64 ? firstLow >> f : firstHigh >> (f - 64)) & 1 != 0 { break }
+                    position += 1
+                }
+            }
             // 앞 단계에서 넘어온 상태를 이 자리 기준으로 풀어 넣는다.
             var nextCount = 0
             let atEnd = position == length
-            for k in 0..<currentCount {
-                if add(Int(current[k]), next, &nextCount, atStart: position == 0, atEnd: atEnd, &s) { return true }
-            }
-            if position == 0 || !anchoredStart {
-                if add(0, next, &nextCount, atStart: position == 0, atEnd: atEnd, &s) { return true }
+            if let closureStart, position > 0, !atEnd {
+                // 가운데 자리: 미리 구해 둔 표에서 옮겨 담기만 한다.
+                let generation = s.generation
+                let mark = s.mark
+                var k = 0
+                let extra = anchoredStart ? 0 : 1 // 고정되지 않은 패턴은 자리마다 처음(0)에서도 출발한다.
+                while k < currentCount + extra {
+                    let pc = k < currentCount ? Int(current[k]) : 0
+                    if closureMatch[pc] { return true }
+                    var j = Int(closureStart[pc])
+                    let stop = Int(closureStart[pc + 1])
+                    while j < stop {
+                        let q = closureItems[j]
+                        if mark[Int(q)] != generation {
+                            mark[Int(q)] = generation
+                            next[nextCount] = q
+                            nextCount += 1
+                        }
+                        j += 1
+                    }
+                    k += 1
+                }
+            } else {
+                for k in 0..<currentCount {
+                    if add(Int(current[k]), next, &nextCount, atStart: position == 0, atEnd: atEnd, &s) { return true }
+                }
+                if position == 0 || !anchoredStart {
+                    if add(0, next, &nextCount, atStart: position == 0, atEnd: atEnd, &s) { return true }
+                }
             }
             if atEnd { return false }
             if nextCount == 0 && anchoredStart { return false }

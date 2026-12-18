@@ -106,7 +106,7 @@ swift build -c release --product allspot-cli
 | `file:` / `folder:` | 파일만 / 폴더만 |
 | `size:>100mb`, `size:1mb..1gb`, `size:empty` | 크기 |
 | `dm:today`, `dm:yesterday`, `dm:thisweek`, `dm:7d`, `dm:>2026-01-01` | 수정한 날짜 |
-| `regex:^IMG_\d+` | 정규식 (흔한 문법은 한글 포함 540만 개에 0.02~0.25초. 앞뒤 살피기·`\b`·경로 정규식은 약 1초) |
+| `regex:^IMG_\d+` | 정규식 (흔한 문법은 한글 포함 540만 개에 0.01~0.06초, 경로 정규식은 0.1~0.3초. 앞뒤 살피기·`\b`는 약 1초) |
 | `ㅂㄱㅅ`, `보ㄱㅅ` | 초성 검색 (자음만, 또는 음절과 섞어서) |
 | `~repotr`, `fuzzy:수업게획서` | 이 낱말만 유사 검색 (오타·빠진 글자 허용) |
 | `kind:image`, `kind:사진`, `kind:doc` | 종류 (image·video·audio·doc·archive·code·folder) |
