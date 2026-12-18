@@ -57,19 +57,11 @@ final class Scanner {
             condition.unlock()
 
             batch.removeAll()
-            _ = Self.list(path, into: &batch, buffer: buffer, bufferSize: bufferSize)
+            let error = Self.list(path, into: &batch, buffer: buffer, bufferSize: bufferSize)
             var subdirectories: [(Int32, String)] = []
-            if batch.count > 0 {
-                let first = index.lock.write { index.isLive(Int(dir)) ? index.appendLocked(batch, to: dir) : -1 }
-                if first >= 0 {
-                    for i in 0..<batch.count where batch.flags[i] & EntryFlag.directory != 0 && batch.flags[i] & EntryFlag.symlink == 0 {
-                        let name = batch.name(i)
-                        let childPath = path == "/" ? "/" + name : path + "/" + name
-                        if !Self.isExcluded(childPath, excluded) {
-                            subdirectories.append((first + Int32(i), childPath))
-                        }
-                    }
-                }
+            // 읽지 못한 폴더(권한 없음, 잠깐 끊긴 클라우드 드라이브)는 색인에 있던 내용을 그대로 둔다.
+            if error == 0 {
+                subdirectories = index.syncListing(batch, to: dir, dirPath: path).filter { !Self.isExcluded($0.1, excluded) }
             }
 
             condition.lock()

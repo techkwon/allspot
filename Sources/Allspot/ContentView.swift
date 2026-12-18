@@ -235,7 +235,12 @@ struct SearchFieldView: NSViewRepresentable {
                 model.focusResults()
                 return true
             case #selector(NSResponder.insertNewline(_:)):
-                model.openSelectedOrFirst()
+                // ↩ 열기, ⌘↩ Finder에서 보기(결과 목록으로 내려가지 않고 바로)
+                if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
+                    model.revealSelectedOrFirst()
+                } else {
+                    model.openSelectedOrFirst()
+                }
                 return true
             case #selector(NSResponder.insertTab(_:)):
                 guard model.canRefine else { return false }

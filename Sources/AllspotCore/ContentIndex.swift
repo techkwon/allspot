@@ -459,6 +459,8 @@ public final class ContentIndexer: @unchecked Sendable {
             return
         }
         scheduled = true
+        // 디스크는 쉬지 않고 조금씩 바뀐다. 따라잡기는 문서 수십만 개의 목록을 훑는 일이라 1분에 한 번을 넘기지 않는다.
+        let delay = delay == 0 ? 0 : max(delay, Self.minimumInterval - Date().timeIntervalSince(lastReconcile))
         stateLock.unlock()
         queue.asyncAfter(deadline: .now() + delay) { [self] in
             stateLock.lock()
@@ -509,10 +511,14 @@ public final class ContentIndexer: @unchecked Sendable {
         onStatus?(snapshot)
     }
 
+    static let minimumInterval: TimeInterval = 60
+    private var lastReconcile = Date.distantPast
+
     private func reconcile() {
         stateLock.lock()
         rerunRequested = false
         running = true
+        lastReconcile = Date()
         let enabled = enabled, includeCloud = includeCloud
         stateLock.unlock()
         defer {

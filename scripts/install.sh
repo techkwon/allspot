@@ -19,7 +19,9 @@ scripts/build-app.sh
 
 # 돌고 있는 앱을 끝내고(색인은 끝낼 때 저장된다) 바꿔 넣는다.
 osascript -e 'tell application id "com.techkwon.allspot" to quit' >/dev/null 2>&1 || true
-for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x Allspot >/dev/null || break; sleep 0.5; done
+for _ in $(seq 1 40); do pgrep -x Allspot >/dev/null || break; sleep 0.5; done
+# 20초 안에 끝나지 않으면(색인 작업에 묶여 있으면) 강제로 끝낸다. 저장본은 마지막 저장 시점의 것이 남는다.
+if pgrep -x Allspot >/dev/null; then pkill -x Allspot || true; sleep 1; fi
 
 mkdir -p "$DEST"
 rm -rf "$DEST/Allspot.app"

@@ -106,21 +106,36 @@ struct ResultsTableView: NSViewRepresentable {
 
         init(model: SearchModel) { self.model = model }
 
+        /// 고른 줄의 항목 id(선택이 바뀔 때 적어 둔다)와 그때의 id 체계
+        private var selectedIds: [Int32] = []
+        private var selectionEpoch: UInt64 = 0
+        private var restoringSelection = false
+
         func reloadIfNeeded(_ table: NSTableView) {
             guard shownVersion != model.resultsVersion else { return }
             shownVersion = model.resultsVersion
-            // 결과가 바뀌어도 고른 항목은 그대로 고른 채 둔다.
-            let selectedIds = Set(table.selectedRowIndexes.prefix(50).compactMap { row in
-                model.info(row: row).map { $0.fullPath }
-            })
+            // 결과가 바뀌어도 고른 항목은 그대로 고른 채 둔다. 경로를 만들지 않고 id만 견주므로 수백만 줄에서도 금방 찾는다.
+            let wanted = selectionEpoch == model.resultsEpoch ? selectedIds : []
+            restoringSelection = true
+            defer { restoringSelection = false }
             table.reloadData()
-            guard !selectedIds.isEmpty, model.results.count < 2_000_000 else { return }
             var rows = IndexSet()
-            let visibleLimit = min(model.results.count, 200_000)
-            for row in 0..<visibleLimit where rows.count < selectedIds.count {
-                if let info = model.info(row: row), selectedIds.contains(info.fullPath) { rows.insert(row) }
+            if wanted.count == 1 {
+                if let row = model.results.firstIndex(of: wanted[0]) { rows.insert(row) }
+            } else if wanted.count > 1 {
+                let set = Set(wanted)
+                model.results.withUnsafeBufferPointer { ids in
+                    for row in 0..<ids.count where set.contains(ids[row]) {
+                        rows.insert(row)
+                        if rows.count == set.count { break }
+                    }
+                }
             }
-            if !rows.isEmpty { table.selectRowIndexes(rows, byExtendingSelection: false) }
+            if rows.isEmpty {
+                if table.numberOfSelectedRows > 0 { table.deselectAll(nil) }
+            } else {
+                table.selectRowIndexes(rows, byExtendingSelection: false)
+            }
         }
 
         func numberOfRows(in tableView: NSTableView) -> Int { model.results.count }
@@ -198,6 +213,11 @@ struct ResultsTableView: NSViewRepresentable {
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
+            if !restoringSelection, let table = notification.object as? NSTableView {
+                let results = model.results
+                selectedIds = table.selectedRowIndexes.prefix(1000).compactMap { $0 < results.count ? results[$0] : nil }
+                selectionEpoch = model.resultsEpoch
+            }
             if let panel = QLPreviewPanel.sharedPreviewPanelExists() ? QLPreviewPanel.shared() : nil, panel.isVisible {
                 panel.reloadData()
             }
@@ -255,6 +275,26 @@ struct ResultsTableView: NSViewRepresentable {
 /// 키보드: 엔터=열기, ⌘엔터/⌘R=Finder에서 보기, 스페이스=훑어보기, ⌘C=경로 복사, ⌘⌫=휴지통,
 /// 글자를 치면 검색창으로 돌아가 이어서 입력, 맨 위에서 ↑ 누르면 검색창으로.
 final class ResultsNSTableView: NSTableView, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+    // 손쉬운 사용(화면 읽기·자동화 도구)이 줄 목록을 물으면 AppKit은 모든 줄에 요소를 만든다.
+    // 결과가 수백만 줄이면 그것만으로 메모리 수 GB와 CPU를 쓰므로, 줄이 많을 때는 보이는 줄만 알려 준다.
+    private static let accessibilityRowLimit = 2000
+
+    override func accessibilityRows() -> [NSAccessibilityRow]? {
+        numberOfRows > Self.accessibilityRowLimit ? accessibilityVisibleRows() : super.accessibilityRows()
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        guard numberOfRows > Self.accessibilityRowLimit else { return super.accessibilityChildren() }
+        var children: [Any] = accessibilityVisibleRows() ?? []
+        children.append(contentsOf: accessibilityColumns() ?? [])
+        if let header = accessibilityHeader() { children.append(header) }
+        return children
+    }
+
+    override func accessibilityVisibleChildren() -> [Any]? {
+        numberOfRows > Self.accessibilityRowLimit ? accessibilityVisibleRows() : super.accessibilityVisibleChildren()
+    }
+
     weak var model: SearchModel?
 
     override func keyDown(with event: NSEvent) {

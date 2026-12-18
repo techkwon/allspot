@@ -7,6 +7,7 @@ import Foundation
 //   allspot-cli fuzzy <빈 폴더>           유사 검색·초성·결과 내 검색을 확인한다
 //   allspot-cli cache [검색어...]         앱이 저장한 실제 색인으로 일반·유사 검색 속도를 잰다
 //   allspot-cli list <검색어>             앱이 저장한 실제 색인에서 찾은 전체 경로를 찍는다
+//   allspot-cli resync <저장본 복사본>     저장본 복사본을 디스크와 맞추는 시간과 색인 크기 변화를 잰다
 //   allspot-cli content [검색어...]       실제 색인으로 문서 내용 색인을 만들고 content:·tag: 등을 시험한다
 //   allspot-cli docs                      형식마다 시험 문서를 만들어 본문 꺼내기·비밀 파일·후보 규칙을 확인한다
 //   allspot-cli worker <도우미> <문서...>  문서 읽기 도우미가 죽거나 엉뚱한 것을 내보내도 버티는지 확인한다
@@ -86,6 +87,31 @@ func cacheBench(_ queries: [String]) {
             }
             print(String(format: "%@ %-20@ %8d개  %7.1f ms", fuzzy ? "유사" : "일반", "\"\(q)\"" as NSString, count, best))
         }
+    }
+    // 정렬 기준별 속도(결과가 많은 검색어와 적은 검색어)
+    for (q, sort) in [("", SortKey.size), ("a", .path), ("a", .size), ("a", .modified), ("readme", .path), ("readme", .size), ("보고서", .path)] {
+        guard let query = try? CompiledQuery.compile(q) else { continue }
+        let outcome = index.search(query, sort: sort)
+        // 순서가 맞는지 앞에서부터 2만 개를 직접 확인한다(경로순은 폴더 낱말을 하나씩 견줘 본다).
+        func key(_ text: String) -> [UInt8] { Array(text.precomposedStringWithCanonicalMapping.lowercased().utf8) }
+        let infos = outcome.ids.prefix(20_000).compactMap { index.info($0, epoch: outcome.epoch) }
+        var ordered = true
+        for (a, b) in zip(infos, infos.dropFirst()) {
+            switch sort {
+            case .size: if a.size > b.size || (a.size == b.size && key(b.name).lexicographicallyPrecedes(key(a.name))) { ordered = false }
+            case .modified: if a.modified > b.modified { ordered = false }
+            case .path:
+                let pa = a.parentPath.split(separator: "/").map { key(String($0)) }, pb = b.parentPath.split(separator: "/").map { key(String($0)) }
+                if pa == pb {
+                    if key(b.name).lexicographicallyPrecedes(key(a.name)) { ordered = false }
+                } else if pb.lexicographicallyPrecedes(pa, by: { $0.lexicographicallyPrecedes($1) }) {
+                    ordered = false
+                }
+            case .name: break
+            }
+        }
+        print(String(format: "정렬 %@ %-14@ %8d개  %7.1f ms  순서 %@", sort.rawValue as NSString, "\"\(q)\"" as NSString, outcome.ids.count,
+                     outcome.elapsed * 1000, ordered ? "✓" : "✗"))
     }
 }
 
@@ -177,6 +203,28 @@ func watch(_ root: String) {
     try? fm.removeItem(at: base.appendingPathComponent("brand"))
     ok = expect("inside.txt", 0, "폴더 삭제 반영") && ok
     ok = expect("path:sub/deep", 1, "경로 검색") && ok
+    // 다시 맞추기: 몇 번을 다시 읽어도 색인이 불어나지 않고, 그 사이 바뀐 것만 반영된다.
+    controller.waitUntilIdle()
+    let slots = index.slotCount, live = index.liveCount
+    controller.resync(base.path)
+    controller.resync(base.path)
+    let unchanged = index.slotCount == slots && index.liveCount == live
+    print("  \(unchanged ? "✓" : "✗") 바뀐 게 없으면 다시 맞춰도 색인이 그대로 (\(slots) → \(index.slotCount))")
+    ok = unchanged && ok
+    try? fm.createDirectory(at: base.appendingPathComponent("resync/a/b"), withIntermediateDirectories: true)
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        fm.createFile(atPath: base.appendingPathComponent("resync/a/b/" + name).path, contents: Data())
+    }
+    try? fm.removeItem(at: base.appendingPathComponent("sub/renamed-beta.md"))
+    fm.createFile(atPath: base.appendingPathComponent("sub/deep/grown.bin").path, contents: Data(count: 4096))
+    controller.resync(base.path)
+    func count(_ query: String) -> Int { index.search(try! CompiledQuery.compile(query)).ids.count }
+    let synced = count("three.txt") == 1 && count("path:resync/a/b") == 4 && count("renamed-beta") == 0 && count("grown.bin size:4096") == 1
+    print("  \(synced ? "✓" : "✗") 다시 맞추면 새 폴더 트리·삭제·크기 변경이 바로 반영")
+    ok = synced && ok
+    let grown = index.slotCount - slots
+    print("  \(grown <= 8 ? "✓" : "✗") 늘어난 자리는 새로 생긴 항목만큼 (\(grown)개)")
+    ok = grown <= 8 && ok
     try? fm.removeItem(at: base)
     print(ok ? "실시간 반영 확인: 모두 통과" : "실시간 반영 확인: 실패 있음")
     exit(ok ? 0 : 1)
@@ -231,6 +279,28 @@ func fuzzyTest(_ root: String) {
     exit(ok ? 0 : 1)
 }
 
+/// 저장본 복사본을 앱처럼(읽기 전용이 아니게) 열어 디스크와 맞추는 데 걸리는 시간과 색인 크기 변화를 잰다.
+func resyncBench(_ cachePath: String) {
+    let controller = IndexController(configuration: IndexController.appConfiguration(), cacheURL: URL(fileURLWithPath: cachePath))
+    let ready = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var signalled = false
+    controller.onStatus = { status in
+        if case .ready(let n) = status, !signalled { signalled = true; print("불러옴: \(n)개"); ready.signal() }
+    }
+    let started = Date()
+    controller.start()
+    ready.wait()
+    let index = controller.index
+    let slots = index.slotCount
+    controller.waitUntilIdle()
+    print(String(format: "시작 직후 따라잡기: %.1f초, 자리 %d → %d, 살아 있는 항목 %d", Date().timeIntervalSince(started), slots, index.slotCount, index.liveCount))
+    for round in 1...2 {
+        let t = Date(), before = index.slotCount
+        controller.resync("/")
+        print(String(format: "전체 다시 맞추기 %d회차: %.1f초, 자리 %d → %d, 살아 있는 항목 %d", round, Date().timeIntervalSince(t), before, index.slotCount, index.liveCount))
+    }
+}
+
 let args = CommandLine.arguments
 if args.count == 2 && args[1] == "docs" { docsTest() }
 guard args.count >= 3 else {
@@ -243,6 +313,7 @@ case "watch": watch(args[2])
 case "fuzzy": fuzzyTest(args[2])
 case "cache": cacheBench(Array(args.dropFirst(2)))
 case "list": cacheList(args[2])
+case "resync": resyncBench(args[2])
 case "content": cacheContent(Array(args.dropFirst(2)))
 case "docs": docsTest()
 case "worker":

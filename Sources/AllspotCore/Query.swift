@@ -40,6 +40,11 @@ public final class CompiledQuery: @unchecked Sendable {
     /// 검색 스레드들이 같은 객체의 참조 수를 동시에 올리고 내리면 서로 막혀 수십 배 느려진다.
     /// fuzzies가 살아 있게 붙들고, 검색 중에는 참조 수를 건드리지 않는 이 표로 부른다.
     private let fuzzyRefs: UnsafeMutableBufferPointer<Unmanaged<FuzzyMatcher>>
+    private let regexRefs: UnsafeMutableBufferPointer<Unmanaged<NSRegularExpression>>
+    /// 정규식마다 "맞으려면 꼭 들어 있어야 하는 글자들"(없으면 빈 것). 이게 없는 이름은 정규식을 돌리지 않고 거른다.
+    private let regexLiterals: UnsafeMutableBufferPointer<UnsafeBufferPointer<UInt8>>
+    /// 대소문자 무시 정규식에서 s는 옛 글자 ſ(U+017F)와도 맞으므로, 꼭 있어야 하는 글자에 s가 있으면 ſ가 든 이름은 거르지 않는다.
+    private let regexLiteralHasS: UnsafeMutableBufferPointer<Bool>
     let needsPath: Bool
     /// 이름 색인 밖에서 답을 구해 와야 하는 조건들
     public let externalTerms: [ExternalTerm]
@@ -52,6 +57,12 @@ public final class CompiledQuery: @unchecked Sendable {
     public var isEmpty: Bool { clauseEnds.isEmpty }
 
     fileprivate init(clauses: [[Alternative]], regexes: [NSRegularExpression], fuzzies: [FuzzyMatcher], externalTerms: [ExternalTerm], owned: [UnsafeMutableRawPointer]) {
+        // 싼 조건(종류·크기·이름)부터 보고 비싼 조건(경로·정규식)은 앞 조건을 통과한 것만 보게 한다. 모두 맞아야 하므로 순서는 결과와 무관하다.
+        let ordered = clauses.enumerated().sorted { a, b in
+            let ca = a.element.map(Self.cost).max() ?? 0, cb = b.element.map(Self.cost).max() ?? 0
+            return ca != cb ? ca < cb : a.offset < b.offset
+        }.map(\.element)
+        let clauses = ordered
         let flat = clauses.flatMap { $0 }
         alternatives = .allocate(capacity: flat.count)
         _ = alternatives.initialize(from: flat)
@@ -66,6 +77,19 @@ public final class CompiledQuery: @unchecked Sendable {
         self.externalTerms = externalTerms
         fuzzyRefs = .allocate(capacity: max(fuzzies.count, 1))
         for (i, matcher) in fuzzies.enumerated() { fuzzyRefs[i] = Unmanaged.passUnretained(matcher) }
+        regexRefs = .allocate(capacity: max(regexes.count, 1))
+        regexLiterals = .allocate(capacity: max(regexes.count, 1))
+        regexLiteralHasS = .allocate(capacity: max(regexes.count, 1))
+        var owned = owned
+        for (i, regex) in regexes.enumerated() {
+            regexRefs[i] = Unmanaged.passUnretained(regex)
+            let literal = RegexLiteral.required(in: regex.pattern) ?? []
+            let copy = UnsafeMutablePointer<UInt8>.allocate(capacity: max(literal.count, 1))
+            copy.initialize(from: literal, count: literal.count)
+            owned.append(UnsafeMutableRawPointer(copy))
+            regexLiterals[i] = UnsafeBufferPointer(start: copy, count: literal.count)
+            regexLiteralHasS[i] = literal.contains(UInt8(ascii: "s"))
+        }
         self.owned = owned
         needsPath = flat.contains { $0.inPath }
         ranksByRelevance = flat.contains { alternative in
@@ -78,7 +102,20 @@ public final class CompiledQuery: @unchecked Sendable {
         alternatives.deallocate()
         clauseEnds.deallocate()
         fuzzyRefs.deallocate()
+        regexRefs.deallocate()
+        regexLiterals.deallocate()
+        regexLiteralHasS.deallocate()
         for pointer in owned { pointer.deallocate() }
+    }
+
+    /// 조건 하나를 검사하는 데 드는 품의 어림값(순서를 정하는 데만 쓴다)
+    private static func cost(_ a: Alternative) -> Int {
+        switch a.predicate {
+        case .isFile, .isFolder, .size, .modified, .external, .ext: return 0
+        case .substring, .wildcard: return a.inPath ? 3 : 1
+        case .fuzzy: return 2
+        case .regex: return a.inPath ? 5 : 4
+        }
     }
 
     /// fuzzy가 참이면 일반 낱말을 모두 유사 검색으로 찾는다.
@@ -142,9 +179,17 @@ public final class CompiledQuery: @unchecked Sendable {
             result = Wildcard.match(pattern, p, n)
         case .regex(let r):
             let (p, n) = text(a, i, v, &scratch)
-            let string = String(decoding: UnsafeBufferPointer(start: p, count: n), as: UTF8.self)
-            let regex = regexes[r]
-            result = regex.firstMatch(in: string, range: NSRange(location: 0, length: string.utf16.count)) != nil
+            let literal = regexLiterals[r]
+            if literal.count > 0 && (n < literal.count || memmem(p, n, literal.baseAddress, literal.count) == nil)
+                && !(regexLiteralHasS[r] && memmem(p, n, RegexLiteral.longS, 2) != nil) {
+                result = false
+                break
+            }
+            // 일치 여부만 필요하므로 결과 객체를 만들지 않는 쪽을 쓴다. 정규식 객체의 참조 수도 건드리지 않는다.
+            let string = String(decoding: UnsafeBufferPointer(start: p, count: n), as: UTF8.self) as NSString
+            result = regexRefs[r]._withUnsafeGuaranteedRef {
+                $0.rangeOfFirstMatch(in: string as String, range: NSRange(location: 0, length: string.length)).location != NSNotFound
+            }
         case .ext(let list):
             let (p, n) = v.key(i)
             var found = false
@@ -183,6 +228,9 @@ struct PathScratch {
     var length = 0
     var valid = false
     private var chain: [Int32] = []
+    /// 방금 만든 경로의 부모 폴더와 그 경로 길이. 같은 폴더의 항목은 이어서 나오므로 이름만 갈아 끼운다.
+    private var cachedParent: Int32 = -2
+    private var parentLength = 0
 
     init() {
         buffer = .allocate(capacity: capacity)
@@ -196,21 +244,104 @@ struct PathScratch {
     }
 
     mutating func build(_ i: Int, _ v: IndexView) {
-        chain.removeAll(keepingCapacity: true)
-        var current = Int32(i)
-        while current > 0 {
-            chain.append(current)
-            current = v.parent[Int(current)]
+        let parent = i > 0 ? v.parent[i] : -1
+        if parent != cachedParent {
+            chain.removeAll(keepingCapacity: true)
+            var current = parent
+            while current > 0 {
+                chain.append(current)
+                current = v.parent[Int(current)]
+            }
+            var built = 0
+            for node in chain.reversed() {
+                let (p, n) = v.key(Int(node))
+                guard built + n + 1 <= capacity else { break }
+                buffer[built] = 0x2F
+                (buffer + built + 1).update(from: p, count: n)
+                built += n + 1
+            }
+            parentLength = built
+            cachedParent = parent
         }
-        length = 0
-        for node in chain.reversed() {
-            let (p, n) = v.key(Int(node))
-            guard length + n + 1 <= capacity else { break }
-            buffer[length] = 0x2F
-            (buffer + length + 1).update(from: p, count: n)
-            length += n + 1
+        length = parentLength
+        if i > 0 {
+            let (p, n) = v.key(i)
+            if length + n + 1 <= capacity {
+                buffer[length] = 0x2F
+                (buffer + length + 1).update(from: p, count: n)
+                length += n + 1
+            }
         }
         valid = true
+    }
+}
+
+/// 정규식에서 "맞는 글에 반드시 들어 있는 글자들"을 보수적으로 뽑는다. 확실하지 않으면 nil(거르지 않음).
+enum RegexLiteral {
+    /// ſ(U+017F)의 UTF-8
+    static let longS: [UInt8] = [0xC5, 0xBF]
+
+    static func required(in pattern: String) -> [UInt8]? {
+        let chars = Array(pattern.unicodeScalars)
+        var best: [UInt8] = []
+        var run: [UInt8] = []
+        func flush() {
+            if run.count > best.count { best = run }
+            run = []
+        }
+        func isPlain(_ c: Unicode.Scalar) -> Bool {
+            c.isASCII && (c.properties.isAlphabetic || (c.value >= 48 && c.value <= 57) || c == "_" || c == "-" || c == " ")
+        }
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            switch c {
+            case "|", "(", ")":
+                // 갈림과 묶음(옵션·앞뒤 살피기 포함)이 있으면 꼭 들어가는 글자를 간단히 알 수 없다.
+                return nil
+            case "[":
+                flush()
+                i += 1
+                if i < chars.count && chars[i] == "^" { i += 1 }
+                if i < chars.count && chars[i] == "]" { i += 1 }
+                while i < chars.count && chars[i] != "]" {
+                    if chars[i] == "[" { return nil } // 겹친 묶음·[:alpha:] 꼴
+                    i += chars[i] == "\\" ? 2 : 1
+                }
+                guard i < chars.count else { return nil }
+            case "\\":
+                guard i + 1 < chars.count else { return nil }
+                let next = chars[i + 1]
+                i += 1
+                if next == "." || next == "-" || next == "_" || next == " " {
+                    if next == "." { flush() } else { run.append(UInt8(next.value)) }
+                } else if "dDwWsSbB".unicodeScalars.contains(next) {
+                    flush()
+                } else {
+                    return nil
+                }
+            case "*", "?", "{":
+                // 바로 앞 글자는 없어도 된다.
+                if !run.isEmpty { run.removeLast() }
+                flush()
+                if c == "{" {
+                    while i < chars.count && chars[i] != "}" { i += 1 }
+                    guard i < chars.count else { return nil }
+                }
+            case "+", "^", "$", ".":
+                flush()
+            default:
+                if isPlain(c) {
+                    let byte = UInt8(c.value)
+                    run.append(byte >= 65 && byte <= 90 ? byte + 32 : byte)
+                } else {
+                    flush()
+                }
+            }
+            i += 1
+        }
+        flush()
+        return best.count >= 2 ? best : nil
     }
 }
 

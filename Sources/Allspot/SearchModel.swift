@@ -109,6 +109,8 @@ final class SearchModel: ObservableObject {
     private var staleWhileHidden = false
     private var infoCache: [Int32: EntryInfo] = [:]
     private var folderSizes: [Int32: Int64] = [:]
+    private var staleFolderSizes: [Int32: Int64] = [:]
+    private var lastFolderSizeRefresh = Date.distantPast
     private var folderSizesPending = Set<Int32>()
     private var folderSizeCancel = CancelToken()
     private let folderSizeQueue = DispatchQueue(label: "allspot.folder-size", qos: .userInitiated)
@@ -189,7 +191,8 @@ final class SearchModel: ObservableObject {
 
     // MARK: - 검색
 
-    func runSearch() {
+    /// refresh가 참이면 색인이 바뀌어 같은 검색을 다시 돌리는 것이다. 결과가 그대로면 화면을 건드리지 않는다.
+    func runSearch(refresh: Bool = false) {
         currentCancel?.cancel()
         let token = CancelToken()
         currentCancel = token
@@ -202,7 +205,11 @@ final class SearchModel: ObservableObject {
         lastSearchAt = Date()
         searchInFlight = true
         refreshAfterSearch = false
+        let shown = refresh ? results : []
+        let shownEpoch = resultsEpoch
         searchQueue.async { [weak self] in
+            // 글자를 빨리 치면 앞 검색들이 줄을 서 있다. 이미 밀려난 검색은 시작하지 않는다.
+            guard !token.isCancelled else { return }
             var begun = Date()
             let compiled: CompiledQuery
             do {
@@ -218,17 +225,29 @@ final class SearchModel: ObservableObject {
             }
             // 결과를 화면에 올린다. final이 거짓이면 Spotlight 답을 기다리는 중간 결과다.
             func publish(_ outcome: SearchOutcome, final: Bool) {
+                // 다시 돌린 검색의 결과가 화면의 것과 같으면 목록을 다시 그리지 않는다(스크롤·선택·폴더 크기가 그대로 남는다).
+                let unchanged = refresh && final && outcome.epoch == shownEpoch && outcome.ids == shown
+                let millis = Date().timeIntervalSince(begun) * 1000
                 DispatchQueue.main.async {
                     guard let self, sequence == self.searchSequence else { return }
+                    if unchanged {
+                        // 보이는 줄의 크기·날짜는 바뀌었을 수 있으니 기억해 둔 것만 비우고 보이는 줄만 다시 그린다.
+                        self.infoCache.removeAll(keepingCapacity: true)
+                        self.refreshVisibleRows()
+                        if self.isSearchingOutside { self.isSearchingOutside = false }
+                        self.finishSearch()
+                        return
+                    }
                     self.queryError = nil
                     self.isSearchingOutside = !final
+                    let sameLayout = outcome.epoch == self.resultsEpoch
                     self.results = outcome.ids
                     self.resultsEpoch = outcome.epoch
                     self.resultCount = outcome.ids.count
                     // Spotlight에서 구해 온 시간까지 넣어야 색인 변경 때 다시 검색하는 간격이 알맞게 벌어진다.
-                    self.searchMillis = Date().timeIntervalSince(begun) * 1000
+                    self.searchMillis = millis
                     self.infoCache.removeAll(keepingCapacity: true)
-                    self.resetFolderSizes()
+                    self.resetFolderSizes(keepStale: sameLayout)
                     self.resultsVersion += 1
                     if final { self.finishSearch() }
                 }
@@ -236,7 +255,11 @@ final class SearchModel: ObservableObject {
             var external: [[ExternalMatch]] = []
             if !compiled.externalTerms.isEmpty {
                 // Spotlight에 묻는 건 무거우므로 글자를 치는 동안은 잠깐 기다렸다가 마지막 것만 묻는다.
-                Thread.sleep(forTimeInterval: 0.25)
+                // 그 사이 다음 글자가 들어오면 바로 물러난다(검색 줄은 하나라, 여기서 붙잡고 있으면 뒤 검색이 그만큼 늦는다).
+                for _ in 0..<10 {
+                    if token.isCancelled { return }
+                    Thread.sleep(forTimeInterval: 0.025)
+                }
                 begun = Date()
                 guard !token.isCancelled, let self else { return }
                 DispatchQueue.main.async { if sequence == self.searchSequence { self.isSearchingOutside = true } }
@@ -371,15 +394,17 @@ final class SearchModel: ObservableObject {
             refreshAfterSearch = true
             return
         }
-        let interval = max(isIndexing ? 3.0 : 1.0, searchMillis / 1000 * 10)
+        let interval = max(isIndexing ? 3.0 : 1.0, searchMillis / 1000 * 30)
         let wait = interval - Date().timeIntervalSince(lastSearchAt)
         if wait <= 0 {
-            runSearch()
+            runSearch(refresh: true)
         } else if !refreshScheduled {
             refreshScheduled = true
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
-                self?.refreshScheduled = false
-                self?.runSearch()
+                guard let self else { return }
+                self.refreshScheduled = false
+                // 기다리는 동안 사용자가 새로 검색했으면 그 검색이 이미 최신이다.
+                if self.searchInFlight { self.refreshAfterSearch = true } else { self.runSearch(refresh: true) }
             }
         }
     }
@@ -394,7 +419,9 @@ final class SearchModel: ObservableObject {
     /// 폴더 크기 합계(뒤에서 계산해 기억해 둔다). 아직 모르면 nil을 주고, 다 세면 그 줄을 다시 그린다.
     func folderSize(row: Int, id: Int32) -> Int64? {
         if let size = folderSizes[id] { return size }
-        guard !folderSizesPending.contains(id) else { return nil }
+        // 다시 세는 동안에는 조금 전 값을 보여 준다(칸이 비었다 채워지며 깜빡이지 않게).
+        let stale = staleFolderSizes[id]
+        guard !folderSizesPending.contains(id) else { return stale }
         folderSizesPending.insert(id)
         let index = controller.index, epoch = resultsEpoch, version = resultsVersion
         let cancel = folderSizeCancel
@@ -405,19 +432,47 @@ final class SearchModel: ObservableObject {
                 self.folderSizes[id] = size
                 self.folderSizesPending.remove(id)
                 if row < self.results.count, self.results[row] == id {
-                    self.tableView?.reloadData(forRowIndexes: [row], columnIndexes: IndexSet(integersIn: 0..<(self.tableView?.numberOfColumns ?? 0)))
+                    if size != stale {
+                        self.tableView?.reloadData(forRowIndexes: [row], columnIndexes: IndexSet(integersIn: 0..<(self.tableView?.numberOfColumns ?? 0)))
+                    }
                 }
             }
         }
-        return nil
+        return stale
     }
 
-    /// 결과가 바뀌면 폴더 크기 계산을 버린다.
-    private func resetFolderSizes() {
+    /// 결과가 바뀌면 폴더 크기 계산을 버린다. keepStale이면(id 체계가 그대로면) 조금 전 값은 다시 셀 때까지 보여 줄 용도로 남긴다.
+    private func resetFolderSizes(keepStale: Bool = false) {
         folderSizeCancel.cancel()
         folderSizeCancel = CancelToken()
+        if keepStale {
+            if staleFolderSizes.count > 4000 { staleFolderSizes.removeAll(keepingCapacity: true) }
+            staleFolderSizes.merge(folderSizes) { _, new in new }
+        } else {
+            staleFolderSizes.removeAll(keepingCapacity: true)
+        }
         folderSizes.removeAll(keepingCapacity: true)
         folderSizesPending.removeAll(keepingCapacity: true)
+    }
+
+    /// 보이는 줄만 다시 그린다(선택·스크롤은 그대로).
+    private func refreshVisibleRows() {
+        guard let table = tableView else { return }
+        let rows = table.rows(in: table.visibleRect)
+        guard rows.length > 0 else { return }
+        // 폴더 크기는 세는 데 오래 걸릴 수 있으니, 세는 중인 것은 끊지 않고 10초에 한 번만 다시 센다.
+        if folderSizesPending.isEmpty && Date().timeIntervalSince(lastFolderSizeRefresh) > 10 {
+            lastFolderSizeRefresh = Date()
+            resetFolderSizes(keepStale: true)
+        }
+        table.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<(rows.location + rows.length)),
+                         columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
+    }
+
+    /// 검색창에서 ⌘↩: 고른 줄(없으면 첫 줄)을 Finder에서 보여 준다.
+    func revealSelectedOrFirst() {
+        let selected = tableView?.selectedRowIndexes ?? []
+        reveal(rows: selected.isEmpty ? (results.isEmpty ? [] : [0]) : selected)
     }
 
     func info(row: Int) -> EntryInfo? {

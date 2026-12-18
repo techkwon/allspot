@@ -24,6 +24,12 @@
 	<string>1</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
+	<key>LSEnvironment</key>
+	<dict>
+		<!-- 해제한 큰 메모리(검색 결과 목록 등)를 malloc이 쥐고 있지 않고 바로 시스템에 돌려주게 한다. -->
+		<key>MallocLargeCache</key>
+		<string>0</string>
+	</dict>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>

@@ -27,7 +27,15 @@ fi
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
-codesign --force --sign - "$APP"
+# 서명: scripts/make-signing-cert.sh로 만든 인증서가 있으면 그것으로 서명한다(빌드해도 앱 신원이 그대로라
+# 전체 디스크 접근 같은 권한이 유지된다). 없으면 임시 서명이라 새로 설치할 때마다 권한을 다시 켜야 한다.
+IDENTITY="${ALLSPOT_SIGN_IDENTITY:-Allspot Local Signing}"
+if security find-certificate -c "$IDENTITY" >/dev/null 2>&1 && codesign --force --sign "$IDENTITY" "$APP" 2>/dev/null; then
+  echo "서명: $IDENTITY"
+else
+  codesign --force --sign - "$APP"
+  echo "서명: 임시(ad-hoc) — 설치 후 권한을 다시 켜야 할 수 있음 (scripts/make-signing-cert.sh 참고)"
+fi
 
 rm -rf "$FINAL.old"
 [ -d "$FINAL" ] && mv "$FINAL" "$FINAL.old"

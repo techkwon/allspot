@@ -85,6 +85,8 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     public var liveCount: Int { lock.read { liveCountStorage } }
+    /// 지운 표시가 된 것까지 포함해 색인이 차지한 자리 수(다시 읽기로 색인이 불어나지 않는지 확인할 때 쓴다)
+    public var slotCount: Int { lock.read { parent.count } }
     public var currentEpoch: UInt64 { lock.read { layoutEpoch } }
 
     // MARK: - 만들기와 비우기
@@ -121,6 +123,9 @@ public final class FileIndex: @unchecked Sendable {
         let first = Int32(parent.count)
         let n = batch.count
         guard n > 0 else { return first }
+        // 위치는 UInt32, id는 Int32로 담는다. 넘칠 만큼 커졌으면 죽지 않고 더 넣지 않는다.
+        guard nameBytes.count + batch.nameBytes.count + batch.keyBytes.count < Int(UInt32.max),
+              parent.count + n < Int(Int32.max) else { return -1 }
         let total = parent.count + n
         for array in [parent, childStart, childCount] as [RawArray<Int32>] { array.reserve(total) }
         nameStart.reserve(total); nameLen.reserve(total); keyStart.reserve(total); keyLen.reserve(total)
@@ -307,7 +312,9 @@ public final class FileIndex: @unchecked Sendable {
             } else {
                 var batch = EntryBatch()
                 wanted.withUnsafeBufferPointer { batch.append(name: $0, flags: EntryFlag.directory, size: 0, mtime: 0) }
-                current = appendLocked(batch, to: current)
+                let created = appendLocked(batch, to: current)
+                guard created >= 0 else { return current }
+                current = created
             }
         }
         return current
@@ -329,8 +336,10 @@ public final class FileIndex: @unchecked Sendable {
     // MARK: - 디렉터리 내용 갱신 (변경 감시용)
 
     /// 디렉터리를 다시 읽은 결과를 색인에 반영한다. 새로 생긴 하위 디렉터리(id, 경로)를 돌려주면 호출한 쪽이 그 안을 읽는다.
-    func applyListing(_ batch: EntryBatch, to dir: Int32, dirPath: String) -> [(Int32, String)] {
+    /// allDirectories가 참이면 새로 생긴 것뿐 아니라 그 디렉터리의 모든 하위 디렉터리를 돌려준다.
+    func applyListing(_ batch: EntryBatch, to dir: Int32, dirPath: String, allDirectories: Bool = false) -> [(Int32, String)] {
         lock.write {
+            guard Int(dir) >= 0, Int(dir) < parent.count, isLive(Int(dir)) else { return [] }
             var existing: [String: Int32] = [:]
             forEachChildLocked(dir) { existing[nameLocked(Int($0))] = $0 }
 
@@ -369,28 +378,122 @@ public final class FileIndex: @unchecked Sendable {
             var newDirectories: [(Int32, String)] = []
             if added.count > 0 {
                 let first = appendLocked(added, to: dir)
-                changed = true
-                for i in 0..<added.count where added.flags[i] & EntryFlag.directory != 0 && added.flags[i] & EntryFlag.symlink == 0 {
-                    let name = added.name(i)
-                    newDirectories.append((first + Int32(i), dirPath == "/" ? "/" + name : dirPath + "/" + name))
+                if first >= 0 {
+                    changed = true
+                    for i in 0..<added.count where added.flags[i] & EntryFlag.directory != 0 && added.flags[i] & EntryFlag.symlink == 0 {
+                        let name = added.name(i)
+                        newDirectories.append((first + Int32(i), dirPath == "/" ? "/" + name : dirPath + "/" + name))
+                    }
                 }
             }
             if changed { generation &+= 1 }
-            return newDirectories
+            return allDirectories ? childDirectoriesLocked(dir, dirPath: dirPath) : newDirectories
+        }
+    }
+
+    /// 디렉터리 바로 아래의 (심볼릭 링크가 아닌) 디렉터리들
+    func childCountLocked(_ dir: Int32) -> Int {
+        var count = 0
+        forEachChildLocked(dir) { _ in count += 1 }
+        return count
+    }
+
+    func childDirectoriesLocked(_ dir: Int32, dirPath: String) -> [(Int32, String)] {
+        var result: [(Int32, String)] = []
+        let prefix = dirPath == "/" ? "/" : dirPath + "/"
+        forEachChildLocked(dir) { child in
+            let f = flags[Int(child)]
+            if f & EntryFlag.directory != 0 && f & EntryFlag.symlink == 0 { result.append((child, prefix + nameLocked(Int(child)))) }
+        }
+        return result
+    }
+
+    private enum ListingDifference { case gone, same, attributes, empty, different }
+
+    /// 읽은 목록이 색인의 자식들과 (순서까지) 같은지 본다. 대부분의 디렉터리는 바뀐 게 없어 여기서 끝난다.
+    private func compareLocked(_ batch: EntryBatch, to dir: Int32) -> ListingDifference {
+        guard Int(dir) >= 0, Int(dir) < parent.count, isLive(Int(dir)) else { return .gone }
+        let kindMask = EntryFlag.directory | EntryFlag.symlink
+        var k = 0
+        var previousEnd = 0
+        var mismatch = false
+        var attributes = false
+        batch.nameBytes.withUnsafeBufferPointer { names in
+            forEachChildLocked(dir) { child in
+                guard !mismatch else { return }
+                guard k < batch.count else { mismatch = true; return }
+                let c = Int(child)
+                let end = batch.nameEnds[k]
+                let length = end - previousEnd
+                if Int(nameLen[c]) != length || (flags[c] & kindMask) != (batch.flags[k] & kindMask)
+                    || (length > 0 && memcmp(nameBytes.pointer + Int(nameStart[c]), names.baseAddress! + previousEnd, length) != 0) {
+                    mismatch = true
+                    return
+                }
+                if size[c] != batch.sizes[k] || mtime[c] != batch.mtimes[k] { attributes = true }
+                previousEnd = end
+                k += 1
+            }
+        }
+        if k == 0 && !mismatch { return batch.count == 0 ? .same : .empty }
+        if mismatch || k != batch.count { return .different }
+        return attributes ? .attributes : .same
+    }
+
+    /// 디렉터리를 읽은 결과를 색인과 맞추되 달라진 것만 고친다(같은 폴더를 몇 번 다시 읽어도 색인이 불어나지 않는다).
+    /// 이어서 내려가며 읽을 하위 디렉터리(id, 경로)를 모두 돌려준다.
+    func syncListing(_ batch: EntryBatch, to dir: Int32, dirPath: String) -> [(Int32, String)] {
+        let (difference, epoch, directories): (ListingDifference, UInt64, [(Int32, String)]) = lock.read {
+            let d = compareLocked(batch, to: dir)
+            return (d, layoutEpoch, d == .same || d == .attributes ? childDirectoriesLocked(dir, dirPath: dirPath) : [])
+        }
+        switch difference {
+        case .gone:
+            return []
+        case .same:
+            return directories
+        case .attributes:
+            lock.write {
+                guard epoch == layoutEpoch, compareLocked(batch, to: dir) == .attributes else { return }
+                var k = 0
+                forEachChildLocked(dir) { child in
+                    size[Int(child)] = batch.sizes[k]
+                    mtime[Int(child)] = batch.mtimes[k]
+                    k += 1
+                }
+                generation &+= 1
+            }
+            return directories
+        case .empty:
+            return lock.write {
+                guard epoch == layoutEpoch, compareLocked(batch, to: dir) == .empty else { return [] }
+                // 살아 있는 자식이 없으므로 자식 자리를 비우고 한 줄로 이어 붙인다.
+                childStart[Int(dir)] = -1
+                childCount[Int(dir)] = 0
+                extraChildren[dir] = nil
+                guard appendLocked(batch, to: dir) >= 0 else { return [] }
+                return childDirectoriesLocked(dir, dirPath: dirPath)
+            }
+        case .different:
+            return applyListing(batch, to: dir, dirPath: dirPath, allDirectories: true)
         }
     }
 
     // MARK: - 이름 순서
 
-    /// 이름 순 정렬을 새로 만든다. 수백만 개면 1~2초 걸리므로 백그라운드에서 부른다.
+    /// 이름 순 정렬을 최신으로 만든다. 이미 정렬된 앞부분은 그대로 두고(지운 것만 빼고), 뒤에 덧붙은 꼬리만 정렬해 합친다.
     public func rebuildNameOrder() {
         let (order, coverage, epoch): ([Int32], Int, UInt64) = lock.read {
             let v = view()
-            var ids: [Int32] = []
-            ids.reserveCapacity(liveCountStorage)
-            for i in 1..<v.count where v.flags[i] & EntryFlag.deleted == 0 { ids.append(Int32(i)) }
-            ids.sort { v.keyLess($0, $1) }
-            return (ids, v.count, layoutEpoch)
+            var kept: [Int32] = []
+            kept.reserveCapacity(liveCountStorage)
+            for id in nameOrder where v.flags[Int(id)] & EntryFlag.deleted == 0 { kept.append(id) }
+            var tail: [Int32] = []
+            if nameOrderCoverage < v.count {
+                for i in max(1, nameOrderCoverage)..<v.count where v.flags[i] & EntryFlag.deleted == 0 { tail.append(Int32(i)) }
+            }
+            tail.sort { v.keyLess($0, $1) }
+            return (Self.merge(kept, tail, v), v.count, layoutEpoch)
         }
         lock.write {
             guard epoch == layoutEpoch else { return }
