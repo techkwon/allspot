@@ -287,9 +287,11 @@ func regexTest() {
         return Int((state >> 33) % UInt64(n))
     }
     func pick(_ items: [String]) -> String { items[next(items.count)] }
-    let literals = ["a", "b", "c", "A", "B", "0", "1", "9", "_", "-", " ", "/", "x", ",", "\\.", "\\-", "\\[", "\\$", "\\+"]
+    let literals = ["a", "b", "c", "A", "B", "0", "1", "9", "_", "-", " ", "/", "x", ",", "\\.", "\\-", "\\[", "\\$", "\\+",
+                    "가", "한", "힣", "ㄱ", "日", "あ", "ー", "보고", "カ"]
     let classes = ["[abc]", "[a-c]", "[^a-c]", "[A-C]", "[^A-C0-9]", "[\\d_]", "[^\\w]", "[a.,]", "[0-9a-f]", "[\\s\\-]", "[^\\d]",
-                   "[\\W]", "[^\\S]", "[x\\.]", "[b-b]", "[^_]"]
+                   "[\\W]", "[^\\S]", "[x\\.]", "[b-b]", "[^_]",
+                   "[가-힣]", "[^가-힣]", "[ㄱ-ㅎ가-힣a-z]", "[한글\\d]", "[^\\w한]", "[一-龥]", "[ぁ-んァ-ヶ]", "[^a가]", "[\\D가-나]", "[\\s日]"]
     let shorthands = ["\\d", "\\D", "\\w", "\\W", "\\s", "\\S", "."]
     let quantifiers = ["", "", "", "", "*", "+", "?", "{2}", "{1,3}", "{2,}", "{0,2}", "*?", "+?", "??", "{1,2}?"]
     // 반복되는 묶음 안에는 끝없는 반복을 넣지 않는다. 겹친 반복은 기준인 NSRegularExpression이 끝나지 않을 만큼 느려진다.
@@ -317,8 +319,8 @@ func regexTest() {
         while next(4) == 0 { parts.append(next(8) == 0 ? "" : sequence(depth, bounded)) }
         return parts.joined(separator: "|")
     }
-    let plain = Array("abcABC019_-. /x,[$+")
-    let odd = ["é", "한", "ſ", "\u{212A}", "\t", "ı", "İ", "ǆ"]
+    let plain = Array("abcABC019_-. /x,[$+가나한힣글ㄱㅎ日本あカー보고")
+    let odd = ["é", "ſ", "\u{212A}", "\t", "ı", "İ", "ǆ", "１", "\u{3000}", "·", "가".decomposedStringWithCanonicalMapping, "😀", "Ａ", "々", "\u{2028}", "ㆍ"]
     func text() -> String {
         var out = ""
         for _ in 0..<next(9) { out += next(40) == 0 ? pick(odd) : String(plain[next(plain.count)]) }
@@ -369,6 +371,11 @@ func regexTest() {
         ("backup( copy)?\\.zip", ["backup.zip", "my backup copy.zip"], ["backup  copy.zip", "backupzip"]),
         ("^$", [""], ["a"]),
         ("v\\d+\\.\\d+", ["app-v1.20.dmg"], ["v1", "v.2"]),
+        ("[가-힣]+\\d{4}", ["보고서2026.hwp", "a회의0001"], ["보고서 2026", "report2026", "보고서202"]),
+        ("^보고서\\s?\\(\\d+\\)", ["보고서(2).hwp", "보고서 (10)"], ["새 보고서(2)", "보고서()"]),
+        ("^\\w+$", ["한글abc_1", "日本語"], ["한글 abc", "a-b", ""]),
+        ("^[^가-힣]+$", ["report.pdf", "日本"], ["보고서.pdf", ""]),
+        ("(계획|보고)서.*\\.hwpx?$", ["2026 수업계획서 최종.hwp", "보고서.HWPX"], ["계획.hwp", "보고서.hwp.bak"]),
     ]
     for (pattern, yes, no) in must {
         guard let matcher = FastRegex.compile(pattern), let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
@@ -387,7 +394,7 @@ func regexTest() {
         if !pass { ok = false }
         print("  \(pass && ok ? "✓" : "✗") /\(pattern)/")
     }
-    let mustNot = ["a(?=b)", "(a)\\1", "\\bword\\b", "a*+", "\\p{L}+", "한글\\d", "[[:alpha:]]", "(?i)a", "a{2", "[a-]", "\\x41", "[a&&b]"]
+    let mustNot = ["a(?=b)", "(a)\\1", "\\bword\\b", "a*+", "\\p{L}+", "é+", "[a-힣]", "１", "[가-\u{D7FF}]", "[[:alpha:]]", "(?i)a", "a{2", "[a-]", "\\x41", "[a&&b]"]
     let taken = mustNot.filter { FastRegex.compile($0) != nil }
     if !taken.isEmpty { ok = false }
     print("  \(taken.isEmpty ? "✓" : "✗") 보장할 수 없는 문법 \(mustNot.count)개는 맡지 않음 \(taken)")

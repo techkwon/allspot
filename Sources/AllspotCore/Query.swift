@@ -337,7 +337,8 @@ enum RegexLiteral {
                     return nil
                 }
             case "*", "?", "{":
-                // 바로 앞 글자는 없어도 된다.
+                // 바로 앞 글자는 없어도 된다(여러 바이트 글자는 통째로 뺀다).
+                while let last = run.last, last & 0xC0 == 0x80 { run.removeLast() }
                 if !run.isEmpty { run.removeLast() }
                 flush()
                 if c == "{" {
@@ -350,6 +351,9 @@ enum RegexLiteral {
                 if isPlain(c) {
                     let byte = UInt8(c.value)
                     run.append(byte >= 65 && byte <= 90 ? byte + 32 : byte)
+                } else if FastRegex.isKnownWide(c.value) {
+                    // 한글·한자·가나는 대소문자가 없어 그 글자 그대로만 맞는다.
+                    run.append(contentsOf: Array(String(c).utf8))
                 } else {
                     flush()
                 }

@@ -4,18 +4,26 @@ import Foundation
 /// 이름마다 문자열 객체를 만들어야 해서 느리다. 여기서는 색인의 UTF-8 바이트를 그대로 본다.
 ///
 /// 결과가 NSRegularExpression(대소문자 무시)과 같아야 하므로 확실한 경우만 맡는다.
-/// - 패턴: ASCII만, 그리고 아래 문법만. 그 밖이면 만들지 않는다(nil) → 전부 NSRegularExpression으로.
+/// - 패턴: ASCII와 "아는 글자"(아래), 그리고 아래 문법만. 그 밖이면 만들지 않는다(nil) → 전부 NSRegularExpression으로.
 ///   글자, `.`, `\d \D \w \W \s \S`, `[...]`, `^ $`, `* + ? {n} {n,} {n,m}`(게으른 꼴 포함), `( )`, `(?: )`, `|`
-/// - 글: 제어 문자나 ASCII 밖 글자를 만나기 전에 맞으면 맞음. 만나면 모름(nil) → 그 글만 NSRegularExpression으로.
+/// - 글: 제어 문자나 모르는 글자를 만나기 전에 맞으면 맞음. 만나면 모름(nil) → 그 글만 NSRegularExpression으로.
+/// - 아는 글자: ASCII, 그리고 한글 음절·호환 자모, 한자(기본 영역), 히라가나·가타카나.
+///   이 글자들은 대소문자가 없고 모두 낱말 글자(\w)이며 숫자·공백이 아니라서 뜻이 분명하다.
+///   악센트 붙은 라틴 글자 등은 대소문자 접기와 유니코드 분류가 얽히므로 맡지 않는다.
 ///
 /// 맞는지 아닌지만 보므로 묶음의 내용이나 욕심·게으름 차이는 결과에 영향이 없다.
 /// 상태를 한꺼번에 따라가는 방식(Thompson)이라 글 길이에 비례하는 시간만 쓴다.
 public final class FastRegex {
-    enum Op: UInt8 { case byte, set, any, split, jump, begin, end, match }
+    enum Op: UInt8 { case char, set, any, split, jump, begin, end, match }
 
     struct Instruction {
         var op: Op
-        var byte: UInt8 = 0
+        var char: UInt32 = 0
+        /// set: ASCII 밖의 아는 글자에 대한 답. (전부 맞음 || ranges 안) != negated
+        var wide: Bool = false
+        var negated: Bool = false
+        var rangeStart: Int32 = 0
+        var rangeCount: Int32 = 0
         var x: Int32 = 0
         var y: Int32 = 0
         var low: UInt64 = 0
@@ -25,12 +33,25 @@ public final class FastRegex {
     static let maxProgram = 600
     let program: UnsafeMutablePointer<Instruction>
     let count: Int
+    /// 묶음([가-힣] 등)의 ASCII 밖 범위들: (처음, 끝) 쌍을 이어 놓은 것
+    let ranges: UnsafeMutablePointer<UInt32>
     /// 패턴이 ^로만 시작하면 첫 자리에서만 출발한다.
     let anchoredStart: Bool
 
-    deinit { program.deallocate() }
+    deinit {
+        program.deallocate()
+        ranges.deallocate()
+    }
 
-    private init(_ instructions: [Instruction], anchoredStart: Bool) {
+    /// ASCII 밖에서 뜻이 분명한 글자인가
+    @inline(__always) static func isKnownWide(_ c: UInt32) -> Bool {
+        (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3131 && c <= 0x318E)
+            || (c >= 0x3041 && c <= 0x3096) || (c >= 0x30A1 && c <= 0x30FA) || c == 0x30FC
+    }
+
+    private init(_ instructions: [Instruction], ranges table: [UInt32], anchoredStart: Bool) {
+        ranges = .allocate(capacity: max(table.count, 1))
+        ranges.initialize(from: table, count: table.count)
         count = instructions.count
         program = .allocate(capacity: instructions.count)
         program.initialize(from: instructions, count: instructions.count)
@@ -38,20 +59,22 @@ public final class FastRegex {
     }
 
     public static func compile(_ pattern: String) -> FastRegex? {
-        var parser = Parser(Array(pattern.utf8))
+        var parser = Parser(pattern.unicodeScalars.map(\.value))
         guard let node = parser.parse() else { return nil }
         var out: [Instruction] = []
-        guard emit(node, &out) else { return nil }
+        var table: [UInt32] = []
+        guard emit(node, &out, &table) else { return nil }
         out.append(Instruction(op: .match))
         guard out.count <= maxProgram else { return nil }
-        return FastRegex(out, anchoredStart: startsAnchored(node))
+        return FastRegex(out, ranges: table, anchoredStart: startsAnchored(node))
     }
 
     // MARK: - 문법 나무
 
     indirect enum Node {
-        case byte(UInt8)
-        case set(UInt64, UInt64)
+        case char(UInt32)
+        /// ASCII 비트맵 둘, ASCII 밖의 아는 글자가 전부 맞는지, ASCII 밖 범위들, 뒤집기([^...])
+        case set(UInt64, UInt64, Bool, [UInt32], Bool)
         case any
         case begin
         case end
@@ -69,16 +92,19 @@ public final class FastRegex {
         }
     }
 
-    private static func emit(_ node: Node, _ out: inout [Instruction]) -> Bool {
+    private static func emit(_ node: Node, _ out: inout [Instruction], _ table: inout [UInt32]) -> Bool {
         guard out.count <= maxProgram else { return false }
         switch node {
-        case .byte(let b): out.append(Instruction(op: .byte, byte: b))
-        case .set(let low, let high): out.append(Instruction(op: .set, low: low, high: high))
+        case .char(let c): out.append(Instruction(op: .char, char: c))
+        case .set(let low, let high, let wide, let list, let negated):
+            out.append(Instruction(op: .set, wide: wide, negated: negated, rangeStart: Int32(table.count / 2), rangeCount: Int32(list.count / 2),
+                                   low: low, high: high))
+            table.append(contentsOf: list)
         case .any: out.append(Instruction(op: .any))
         case .begin: out.append(Instruction(op: .begin))
         case .end: out.append(Instruction(op: .end))
         case .sequence(let items):
-            for item in items { guard emit(item, &out) else { return false } }
+            for item in items { guard emit(item, &out, &table) else { return false } }
         case .alternation(let items):
             var jumps: [Int] = []
             for (i, item) in items.enumerated() {
@@ -86,22 +112,22 @@ public final class FastRegex {
                     let split = out.count
                     out.append(Instruction(op: .split))
                     out[split].x = Int32(out.count)
-                    guard emit(item, &out) else { return false }
+                    guard emit(item, &out, &table) else { return false }
                     jumps.append(out.count)
                     out.append(Instruction(op: .jump))
                     out[split].y = Int32(out.count)
                 } else {
-                    guard emit(item, &out) else { return false }
+                    guard emit(item, &out, &table) else { return false }
                 }
             }
             for j in jumps { out[j].x = Int32(out.count) }
         case .repetition(let inner, let low, let high):
-            for _ in 0..<low { guard emit(inner, &out) else { return false } }
+            for _ in 0..<low { guard emit(inner, &out, &table) else { return false } }
             if high < 0 {
                 let split = out.count
                 out.append(Instruction(op: .split))
                 out[split].x = Int32(out.count)
-                guard emit(inner, &out) else { return false }
+                guard emit(inner, &out, &table) else { return false }
                 out.append(Instruction(op: .jump, x: Int32(split)))
                 out[split].y = Int32(out.count)
             } else {
@@ -110,7 +136,7 @@ public final class FastRegex {
                     splits.append(out.count)
                     out.append(Instruction(op: .split))
                     out[out.count - 1].x = Int32(out.count)
-                    guard emit(inner, &out) else { return false }
+                    guard emit(inner, &out, &table) else { return false }
                 }
                 for s in splits { out[s].y = Int32(out.count) }
             }
@@ -121,14 +147,14 @@ public final class FastRegex {
     // MARK: - 해석
 
     private struct Parser {
-        let p: [UInt8]
+        let p: [UInt32]
         var i = 0
         var depth = 0
 
-        init(_ pattern: [UInt8]) { p = pattern }
+        init(_ pattern: [UInt32]) { p = pattern }
 
         mutating func parse() -> Node? {
-            guard !p.isEmpty, p.allSatisfy({ $0 >= 0x20 && $0 < 0x7F }) else { return nil }
+            guard !p.isEmpty, p.allSatisfy({ ($0 >= 0x20 && $0 < 0x7F) || FastRegex.isKnownWide($0) }) else { return nil }
             guard let node = alternation(), i == p.count else { return nil }
             return node
         }
@@ -138,7 +164,7 @@ public final class FastRegex {
             while true {
                 guard let s = sequence() else { return nil }
                 branches.append(s)
-                if i < p.count && p[i] == UInt8(ascii: "|") { i += 1 } else { break }
+                if i < p.count && p[i] == UInt32(UInt8(ascii: "|")) { i += 1 } else { break }
             }
             return branches.count == 1 ? branches[0] : .alternation(branches)
         }
@@ -147,8 +173,8 @@ public final class FastRegex {
             var items: [Node] = []
             while i < p.count {
                 let c = p[i]
-                if c == UInt8(ascii: "|") { break }
-                if c == UInt8(ascii: ")") {
+                if c == UInt32(UInt8(ascii: "|")) { break }
+                if c == UInt32(UInt8(ascii: ")")) {
                     if depth == 0 { return nil }
                     break
                 }
@@ -168,32 +194,32 @@ public final class FastRegex {
             let c = p[i]
             i += 1
             switch c {
-            case UInt8(ascii: "("):
-                if i < p.count && p[i] == UInt8(ascii: "?") {
+            case UInt32(UInt8(ascii: "(")):
+                if i < p.count && p[i] == UInt32(UInt8(ascii: "?")) {
                     // (?: ) 만 안다. 앞뒤 살피기·옵션·이름 붙은 묶음은 맡지 않는다.
-                    guard i + 1 < p.count, p[i + 1] == UInt8(ascii: ":") else { return nil }
+                    guard i + 1 < p.count, p[i + 1] == UInt32(UInt8(ascii: ":")) else { return nil }
                     i += 2
                 }
                 depth += 1
-                guard let inner = alternation(), i < p.count, p[i] == UInt8(ascii: ")") else { return nil }
+                guard let inner = alternation(), i < p.count, p[i] == UInt32(UInt8(ascii: ")")) else { return nil }
                 i += 1
                 depth -= 1
                 return inner
-            case UInt8(ascii: "["): return characterClass()
-            case UInt8(ascii: "."): return .any
-            case UInt8(ascii: "^"): return .begin
-            case UInt8(ascii: "$"): return .end
-            case UInt8(ascii: "\\"):
+            case UInt32(UInt8(ascii: "[")): return characterClass()
+            case UInt32(UInt8(ascii: ".")): return .any
+            case UInt32(UInt8(ascii: "^")): return .begin
+            case UInt32(UInt8(ascii: "$")): return .end
+            case UInt32(UInt8(ascii: "\\")):
                 guard i < p.count else { return nil }
                 let e = p[i]
                 i += 1
-                if let (low, high) = Self.shorthand(e) { return .set(low, high) }
+                if let (low, high, wide) = Self.shorthand(e) { return .set(low, high, wide, [], false) }
                 guard Self.isPunctuation(e) else { return nil }
-                return .byte(e)
-            case UInt8(ascii: "*"), UInt8(ascii: "+"), UInt8(ascii: "?"), UInt8(ascii: "{"), UInt8(ascii: "}"), UInt8(ascii: "]"):
+                return .char(e)
+            case UInt32(UInt8(ascii: "*")), UInt32(UInt8(ascii: "+")), UInt32(UInt8(ascii: "?")), UInt32(UInt8(ascii: "{")), UInt32(UInt8(ascii: "}")), UInt32(UInt8(ascii: "]")):
                 return nil
             default:
-                return .byte(c >= 65 && c <= 90 ? c + 32 : c)
+                return .char(c >= 65 && c <= 90 ? c + 32 : c)
             }
         }
 
@@ -201,21 +227,21 @@ public final class FastRegex {
             guard i < p.count else { return atom }
             var low = 1, high = 1
             switch p[i] {
-            case UInt8(ascii: "*"): low = 0; high = -1; i += 1
-            case UInt8(ascii: "+"): low = 1; high = -1; i += 1
-            case UInt8(ascii: "?"): low = 0; high = 1; i += 1
-            case UInt8(ascii: "{"):
+            case UInt32(UInt8(ascii: "*")): low = 0; high = -1; i += 1
+            case UInt32(UInt8(ascii: "+")): low = 1; high = -1; i += 1
+            case UInt32(UInt8(ascii: "?")): low = 0; high = 1; i += 1
+            case UInt32(UInt8(ascii: "{")):
                 i += 1
                 guard let a = number() else { return nil }
                 low = a; high = a
-                if i < p.count && p[i] == UInt8(ascii: ",") {
+                if i < p.count && p[i] == UInt32(UInt8(ascii: ",")) {
                     i += 1
-                    if i < p.count && p[i] == UInt8(ascii: "}") { high = -1 } else {
+                    if i < p.count && p[i] == UInt32(UInt8(ascii: "}")) { high = -1 } else {
                         guard let b = number(), b >= a else { return nil }
                         high = b
                     }
                 }
-                guard i < p.count, p[i] == UInt8(ascii: "}") else { return nil }
+                guard i < p.count, p[i] == UInt32(UInt8(ascii: "}")) else { return nil }
                 i += 1
             default:
                 return atom
@@ -223,8 +249,8 @@ public final class FastRegex {
             guard allowed, low <= 64, high <= 64 else { return nil }
             if i < p.count {
                 // 게으른 꼴(*? 등)은 맞는지 여부가 같다. 독점 꼴(*+ 등)과 겹친 수량자는 맡지 않는다.
-                if p[i] == UInt8(ascii: "?") { i += 1 }
-                if i < p.count, [UInt8(ascii: "*"), UInt8(ascii: "+"), UInt8(ascii: "?"), UInt8(ascii: "{")].contains(p[i]) { return nil }
+                if p[i] == UInt32(UInt8(ascii: "?")) { i += 1 }
+                if i < p.count, [UInt32(UInt8(ascii: "*")), UInt32(UInt8(ascii: "+")), UInt32(UInt8(ascii: "?")), UInt32(UInt8(ascii: "{"))].contains(p[i]) { return nil }
             }
             return .repetition(atom, low, high)
         }
@@ -241,24 +267,27 @@ public final class FastRegex {
 
         private mutating func characterClass() -> Node? {
             var low: UInt64 = 0, high: UInt64 = 0
-            func add(_ b: UInt8) {
+            var wide = false
+            var list: [UInt32] = []
+            func add(_ b: UInt32) {
                 if b < 64 { low |= UInt64(1) << UInt64(b) } else { high |= UInt64(1) << UInt64(b - 64) }
             }
             var negated = false
-            if i < p.count && p[i] == UInt8(ascii: "^") { negated = true; i += 1 }
+            if i < p.count && p[i] == UInt32(UInt8(ascii: "^")) { negated = true; i += 1 }
             var any = false
             while true {
                 guard i < p.count else { return nil }
                 var c = p[i]
-                if c == UInt8(ascii: "]") { break }
+                if c == UInt32(UInt8(ascii: "]")) { break }
                 i += 1
                 var single = true
-                if c == UInt8(ascii: "\\") {
+                if c == UInt32(UInt8(ascii: "\\")) {
                     guard i < p.count else { return nil }
                     let e = p[i]
                     i += 1
-                    if let (l, h) = Self.shorthand(e) {
+                    if let (l, h, w) = Self.shorthand(e) {
                         low |= l; high |= h
+                        if w { wide = true }
                         single = false
                     } else {
                         guard Self.isPunctuation(e) else { return nil }
@@ -270,25 +299,27 @@ public final class FastRegex {
                 any = true
                 guard single else {
                     // \d-x 같은 꼴은 맡지 않는다.
-                    if i < p.count && p[i] == UInt8(ascii: "-") { return nil }
+                    if i < p.count && p[i] == UInt32(UInt8(ascii: "-")) { return nil }
                     continue
                 }
-                if i + 1 < p.count && p[i] == UInt8(ascii: "-") && p[i + 1] != UInt8(ascii: "]") {
+                if i + 1 < p.count && p[i] == UInt32(UInt8(ascii: "-")) && p[i + 1] != UInt32(UInt8(ascii: "]")) {
                     i += 1
                     var d = p[i]
                     i += 1
-                    if d == UInt8(ascii: "\\") {
+                    if d == UInt32(UInt8(ascii: "\\")) {
                         guard i < p.count, Self.isPunctuation(p[i]) else { return nil }
                         d = p[i]
                         i += 1
                     } else if !Self.isClassPlain(d) {
                         return nil
                     }
-                    guard d >= c else { return nil }
-                    for b in c...d { add(b) }
+                    // 범위의 두 끝은 둘 다 ASCII이거나 둘 다 아는 글자여야 한다. 섞이면 그 사이의 글자들이
+                    // 대소문자 접기로 ASCII 글자까지 끌어들일 수 있다(예: K 기호와 k).
+                    guard d >= c, (c < 128) == (d < 128) else { return nil }
+                    if c < 128 { for b in c...d { add(b) } } else { list.append(c); list.append(d) }
                 } else {
-                    if i < p.count && p[i] == UInt8(ascii: "-") { return nil } // 끝에 놓인 -
-                    add(c)
+                    if i < p.count && p[i] == UInt32(UInt8(ascii: "-")) { return nil } // 끝에 놓인 -
+                    if c < 128 { add(c) } else { list.append(c); list.append(c) }
                 }
             }
             i += 1
@@ -297,32 +328,33 @@ public final class FastRegex {
             let lower = (high >> 33) & 0x3FF_FFFF, upper = (high >> 1) & 0x3FF_FFFF
             high |= (lower << 1) | (upper << 33)
             if negated { low = ~low; high = ~high }
-            return .set(low, high)
+            return .set(low, high, wide, list, negated)
         }
 
         /// 묶음 안에서 \ 없이 써도 뜻이 분명한 글자
-        private static func isClassPlain(_ c: UInt8) -> Bool {
-            (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
-                || c == UInt8(ascii: "_") || c == UInt8(ascii: " ") || c == UInt8(ascii: ".") || c == UInt8(ascii: ",")
+        private static func isClassPlain(_ c: UInt32) -> Bool {
+            (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || FastRegex.isKnownWide(c)
+                || c == UInt32(UInt8(ascii: "_")) || c == UInt32(UInt8(ascii: " ")) || c == UInt32(UInt8(ascii: ".")) || c == UInt32(UInt8(ascii: ","))
         }
 
         /// \ 뒤에 와서 그 글자 자체를 뜻하는 것(영문자·숫자는 뜻이 따로 있으므로 뺀다)
-        private static func isPunctuation(_ c: UInt8) -> Bool {
+        private static func isPunctuation(_ c: UInt32) -> Bool {
             c > 0x20 && c < 0x7F && !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122))
         }
 
-        private static func shorthand(_ e: UInt8) -> (UInt64, UInt64)? {
+        /// 셋째 값: ASCII 밖의 아는 글자(모두 낱말 글자, 숫자·공백 아님)가 여기에 드는가
+        private static func shorthand(_ e: UInt32) -> (UInt64, UInt64, Bool)? {
             let digits: UInt64 = 0x03FF_0000_0000_0000
             let letters: UInt64 = 0x07FF_FFFE_07FF_FFFE
             let underscore: UInt64 = UInt64(1) << 31
             let spaces: UInt64 = (UInt64(1) << 9) | (UInt64(1) << 10) | (UInt64(1) << 12) | (UInt64(1) << 13) | (UInt64(1) << 32)
             switch e {
-            case UInt8(ascii: "d"): return (digits, 0)
-            case UInt8(ascii: "D"): return (~digits, ~0)
-            case UInt8(ascii: "w"): return (digits, letters | underscore)
-            case UInt8(ascii: "W"): return (~digits, ~(letters | underscore))
-            case UInt8(ascii: "s"): return (spaces, 0)
-            case UInt8(ascii: "S"): return (~spaces, ~0)
+            case UInt32(UInt8(ascii: "d")): return (digits, 0, false)
+            case UInt32(UInt8(ascii: "D")): return (~digits, ~0, true)
+            case UInt32(UInt8(ascii: "w")): return (digits, letters | underscore, true)
+            case UInt32(UInt8(ascii: "W")): return (~digits, ~(letters | underscore), false)
+            case UInt32(UInt8(ascii: "s")): return (spaces, 0, false)
+            case UInt32(UInt8(ascii: "S")): return (~spaces, ~0, true)
             default: return nil
             }
         }
@@ -410,8 +442,20 @@ public final class FastRegex {
             if atEnd { return false }
             if nextCount == 0 && anchoredStart { return false }
             let raw = text[position]
-            if raw < 0x20 || raw >= 0x7F { return nil }
-            let byte = raw >= 65 && raw <= 90 ? raw + 32 : raw
+            var c = UInt32(raw)
+            var width = 1
+            if raw >= 0x80 {
+                // 아는 글자는 모두 3바이트짜리다.
+                guard raw & 0xF0 == 0xE0, position + 2 < length,
+                      text[position + 1] & 0xC0 == 0x80, text[position + 2] & 0xC0 == 0x80 else { return nil }
+                c = UInt32(raw & 0x0F) << 12 | UInt32(text[position + 1] & 0x3F) << 6 | UInt32(text[position + 2] & 0x3F)
+                guard FastRegex.isKnownWide(c) else { return nil }
+                width = 3
+            } else if raw < 0x20 || raw == 0x7F {
+                return nil
+            } else if raw >= 65 && raw <= 90 {
+                c += 32
+            }
             // 글자 하나를 쓰고 넘어갈 상태만 남긴다.
             currentCount = 0
             for k in 0..<nextCount {
@@ -419,13 +463,27 @@ public final class FastRegex {
                 let ins = program[pc]
                 let ok: Bool
                 switch ins.op {
-                case .byte: ok = ins.byte == byte
-                case .set: ok = (byte < 64 ? ins.low >> UInt64(byte) : ins.high >> UInt64(byte - 64)) & 1 != 0
+                case .char: ok = ins.char == c
+                case .set:
+                    if c < 128 {
+                        ok = (c < 64 ? ins.low >> UInt64(c) : ins.high >> UInt64(c - 64)) & 1 != 0
+                    } else {
+                        var inside = ins.wide
+                        if !inside {
+                            var r = Int(ins.rangeStart) * 2
+                            let stop = r + Int(ins.rangeCount) * 2
+                            while r < stop {
+                                if c >= ranges[r] && c <= ranges[r + 1] { inside = true; break }
+                                r += 2
+                            }
+                        }
+                        ok = inside != ins.negated
+                    }
                 default: ok = true // any
                 }
                 if ok { current[currentCount] = UInt16(pc + 1); currentCount += 1 }
             }
-            position += 1
+            position += width
         }
     }
 }
